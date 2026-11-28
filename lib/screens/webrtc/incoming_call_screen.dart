@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../services/webrtc/call_manager.dart';
 import '../../services/api_service.dart';
+import '../../widgets/xb_display_name.dart';
 import 'active_call_screen.dart';
 import 'package:xaneo/main.dart';
 import 'package:xaneo/l10n/app_localizations.dart';
@@ -121,8 +122,10 @@ class _IncomingCallDialogState extends State<IncomingCallDialog> with SingleTick
               SizedBox(height: 20),
 
               // Caller Name
-              Text(
+              XbCallDisplayName(
                 callManager.targetName ?? (AppLocalizations.of(context)?.neizvestnyy_be89 ?? 'Fallback'),
+                dio: ApiService().dio,
+                userId: callManager.targetUserId,
                 style: TextStyle(
                   color: isDark ? Colors.white : Colors.black87,
                   fontSize: 17,

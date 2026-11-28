@@ -629,7 +629,7 @@ class _ScheduledEditDialogState extends State<_ScheduledEditDialog> {
           );
         }
       }
-      final encrypted = await widget.seal(_text.text);
+      final encrypted = await widget.seal(_text.text, _sendAt ?? widget.job.sendAt);
       await widget.api.edit(widget.job, encrypted, _files, sendAt: _sendAt);
       if (mounted) Navigator.pop(context, true);
     } catch (error) {

@@ -18,6 +18,7 @@ import '../utils/ssl_helper.dart';
 import '../widgets/settings_modal.dart';
 import '../widgets/custom_toast.dart';
 import '../widgets/qr_login_verification_modal.dart';
+import '../widgets/account_switcher_modal.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 /// Экран входа в систему с продвинутыми 3D эффектами
@@ -35,7 +36,9 @@ class _LoginScreenState extends State<LoginScreen>
   final _passwordController = TextEditingController();
   late final Future<int?> _loginOriginUserId;
 
-  bool _hasAccounts = false;
+  bool _hasActiveAccount = false;
+  List<AccountInfo> _savedLoginAccounts = [];
+  bool _isQuickLogin = false;
   int _currentStep = 0; // 0: login/username, 1: password or code
   bool _isQrMode = true;
   bool _isLoading = false;
@@ -204,7 +207,7 @@ class _LoginScreenState extends State<LoginScreen>
   Future<void> _connectQrStatusSocket() async {
     final token = _qrToken;
     final pollSecret = _qrPollSecret;
-    if (!mounted || _isQrApproved || token == null || pollSecret == null) {
+    if (!mounted || _isQuickLogin || _isQrApproved || token == null || pollSecret == null) {
       return;
     }
 
@@ -286,7 +289,7 @@ class _LoginScreenState extends State<LoginScreen>
   Future<void> _checkQrStatus({bool forceAfterCurrent = false}) async {
     final token = _qrToken;
     final pollSecret = _qrPollSecret;
-    if (!mounted || _isQrApproved || token == null || pollSecret == null) {
+    if (!mounted || _isQuickLogin || _isQrApproved || token == null || pollSecret == null) {
       return;
     }
     if (_qrStatusRequestInFlight) {
@@ -430,7 +433,10 @@ class _LoginScreenState extends State<LoginScreen>
 
       final profileRes = await _apiService.getProfile();
       final saved = profileRes.success && profileRes.data != null
-          ? await AccountService().saveCurrentAccount(profileRes.data!)
+          ? await AccountService().saveCurrentAccount(
+              profileRes.data!,
+              deviceGrant: data['device_grant']?.toString(),
+            )
           : false;
       if (!saved) throw StateError('ACCOUNT_COMMIT_FAILED');
 
@@ -440,6 +446,7 @@ class _LoginScreenState extends State<LoginScreen>
           context,
           AppLocalizations.of(context)?.loginApproved ?? 'Вход выполнен',
           type: ToastType.success,
+          useXnx: false,
         );
         Navigator.of(context).pushReplacementNamed('/messenger');
       }
@@ -455,6 +462,7 @@ class _LoginScreenState extends State<LoginScreen>
               )?.oshibkaVosstanovleniyaKlyucheyNeUdalos_fe7b ??
               'Не удалось перенести ключи шифрования',
           type: ToastType.error,
+          useXnx: false,
         );
       }
     }
@@ -568,6 +576,7 @@ class _LoginScreenState extends State<LoginScreen>
           context,
           l10n?.codeSentToBot ?? 'Код отправлен в чат «Уведомления Xaneo».',
           type: ToastType.success,
+          useXnx: false,
         );
       } else {
         setState(() {
@@ -626,6 +635,7 @@ class _LoginScreenState extends State<LoginScreen>
           l10n?.confirmOnDeviceStatus ??
               'Продолжите на уже авторизованном устройстве.',
           type: ToastType.success,
+          useXnx: false,
         );
         _codePollTimer?.cancel();
         _codePollTimer = Timer.periodic(
@@ -732,6 +742,7 @@ class _LoginScreenState extends State<LoginScreen>
               l10n?.oshibkaVosstanovleniyaKlyucheyNeUdalos_fe7b ??
                   'Не удалось разблокировать ключи шифрования',
               type: ToastType.error,
+              useXnx: false,
             );
           }
           return;
@@ -739,7 +750,10 @@ class _LoginScreenState extends State<LoginScreen>
 
         final profileRes = await _apiService.getProfile();
         final saved = profileRes.success && profileRes.data != null
-            ? await AccountService().saveCurrentAccount(profileRes.data!)
+            ? await AccountService().saveCurrentAccount(
+              profileRes.data!,
+              deviceGrant: response.data?['device_grant']?.toString(),
+            )
             : false;
         if (!saved) {
           await _rollbackFailedLogin();
@@ -753,6 +767,7 @@ class _LoginScreenState extends State<LoginScreen>
             context,
             l10n?.loginApproved ?? 'Вход успешно выполнен!',
             type: ToastType.success,
+            useXnx: false,
           );
           Navigator.of(context).pushReplacementNamed('/messenger');
         }
@@ -871,7 +886,10 @@ class _LoginScreenState extends State<LoginScreen>
 
         final profileRes = await _apiService.getProfile();
         final saved = profileRes.success && profileRes.data != null
-            ? await AccountService().saveCurrentAccount(profileRes.data!)
+            ? await AccountService().saveCurrentAccount(
+              profileRes.data!,
+              deviceGrant: response.data?['device_grant']?.toString(),
+            )
             : false;
         if (!saved) throw StateError('ACCOUNT_COMMIT_FAILED');
 
@@ -881,6 +899,7 @@ class _LoginScreenState extends State<LoginScreen>
             context,
             l10n?.loginApproved ?? 'Вход успешно выполнен!',
             type: ToastType.success,
+            useXnx: false,
           );
           Navigator.of(context).pushReplacementNamed('/messenger');
         }
@@ -940,12 +959,116 @@ class _LoginScreenState extends State<LoginScreen>
   }
 
   Future<void> _checkAccounts() async {
-    final accounts = await AccountService().getAccounts();
+    final accounts = await AccountService().getSavedLoginAccounts();
+    final active = await AccountService().getActiveUserId();
     if (mounted) {
       setState(() {
-        _hasAccounts = accounts.isNotEmpty;
+        _savedLoginAccounts = accounts;
+        _hasActiveAccount = active != null;
       });
     }
+  }
+
+  String get _quickLoginTitle => _authText('Быстрый вход', 'Quick sign-in');
+
+  Future<void> _selectQuickLoginAccount() async {
+    final account = await AccountSwitcherModal.show(
+      context: context,
+      accounts: _savedLoginAccounts,
+    );
+    if (account != null && mounted) await _quickLogin(account);
+  }
+
+  Future<void> _quickLogin(AccountInfo account) async {
+    if (_isQuickLogin ||
+        _isQrApproved ||
+        _isQrAwaitingApproval ||
+        _qrStatusRequestInFlight ||
+        _isLoading) {
+      return;
+    }
+    setState(() => _isQuickLogin = true);
+    _stopQrRealtime();
+    var activated = false;
+    try {
+      final service = AccountService();
+      var response = await service.quickLogin(account);
+      if (!mounted) return;
+      final challenge = response.data?['challenge_id'];
+      if (response.data?['requires_2fa'] == true && challenge is String) {
+        final code = await _askQuickLoginCode();
+        if (!mounted || code == null) return;
+        response = await service.quickLogin(account, challengeId: challenge, code: code);
+      }
+      if (!mounted) return;
+      activated = response.success && response.data?['success'] == true;
+      if (activated) {
+        Navigator.of(context).pushReplacementNamed('/messenger');
+      } else {
+        final grantExpired = response.data?['code'] == 'INVALID_DEVICE_GRANT';
+        CustomToast.show(
+          context,
+          grantExpired
+              ? _authText(
+                  'Быстрый вход истёк. Войдите по QR-коду или коду.',
+                  'Quick sign-in expired. Use the QR code or sign in with a code.',
+                )
+              : response.error ?? _authText(
+                  'Не удалось войти через сохранённый аккаунт.',
+                  'Could not sign in with the saved account.',
+                ),
+          type: ToastType.error,
+          useXnx: false,
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        CustomToast.show(
+          context,
+          _authText('Не удалось войти. Попробуйте ещё раз.', 'Sign-in failed. Try again.'),
+          type: ToastType.error,
+          useXnx: false,
+        );
+      }
+    } finally {
+      if (mounted && !activated) {
+        setState(() => _isQuickLogin = false);
+        unawaited(_connectQrStatusSocket());
+        unawaited(_checkQrStatus());
+      }
+    }
+  }
+
+  Future<String?> _askQuickLoginCode() {
+    var code = '';
+    final l10n = AppLocalizations.of(context)!;
+    return showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(l10n.twoFactorAuth),
+        content: TextField(
+          autofocus: true,
+          keyboardType: TextInputType.number,
+          maxLength: 6,
+          decoration: InputDecoration(labelText: l10n.enterVerificationCode),
+          onChanged: (value) => code = value.trim(),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: Text(MaterialLocalizations.of(context).cancelButtonLabel),
+          ),
+          TextButton(
+            onPressed: () {
+              if (RegExp(r'^\d{6}$').hasMatch(code)) {
+                Navigator.of(context).pop(code);
+              }
+            },
+            child: Text(MaterialLocalizations.of(context).okButtonLabel),
+          ),
+        ],
+      ),
+    );
   }
 
   @override
@@ -955,7 +1078,7 @@ class _LoginScreenState extends State<LoginScreen>
     final isDark = themeProvider.isDarkMode;
     final screenWidth = MediaQuery.of(context).size.width;
     final showRightPanel = screenWidth > 750;
-    final canGoBack = Navigator.of(context).canPop() || _hasAccounts;
+    final canGoBack = Navigator.of(context).canPop() || _hasActiveAccount;
 
     return Scaffold(
       backgroundColor: isDark
@@ -1041,7 +1164,7 @@ class _LoginScreenState extends State<LoginScreen>
                     } else {
                       if (Navigator.of(context).canPop()) {
                         Navigator.of(context).pop();
-                      } else if (_hasAccounts) {
+                      } else if (_hasActiveAccount) {
                         Navigator.of(
                           context,
                         ).pushReplacementNamed('/messenger');
@@ -1227,12 +1350,14 @@ class _LoginScreenState extends State<LoginScreen>
         SizedBox(
           width: double.infinity,
           child: ElevatedButton.icon(
-            onPressed: () {
-              setState(() {
-                _isQrMode = false;
-                _currentStep = 0;
-              });
-            },
+            onPressed: _isQuickLogin
+                ? null
+                : () {
+                    setState(() {
+                      _isQrMode = false;
+                      _currentStep = 0;
+                    });
+                  },
             icon: Icon(
               Icons.password,
               color: context.xnxColor("btn-primary-text") ?? (isDark ? Colors.black : Colors.white),
@@ -1254,6 +1379,20 @@ class _LoginScreenState extends State<LoginScreen>
             ),
           ),
         ),
+        if (_savedLoginAccounts.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          SizedBox(
+            width: double.infinity,
+            child: TextButton(
+              onPressed: _isQuickLogin ? null : _selectQuickLoginAccount,
+              style: TextButton.styleFrom(
+                foregroundColor: context.xnxColor('text') ??
+                    (isDark ? Colors.white : Colors.black),
+              ),
+              child: Text(_quickLoginTitle),
+            ),
+          ),
+        ],
       ],
     );
   }

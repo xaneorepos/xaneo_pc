@@ -8,12 +8,14 @@ class SessionSecrets {
   final String refreshToken;
   final String x25519Private;
   final String ed25519Private;
+  final String? deviceGrant;
 
   const SessionSecrets({
     required this.accessToken,
     required this.refreshToken,
     required this.x25519Private,
     required this.ed25519Private,
+    this.deviceGrant,
   });
 
   bool get isComplete =>
@@ -26,12 +28,14 @@ class SessionSecrets {
     String? refreshToken,
     String? x25519Private,
     String? ed25519Private,
+    String? deviceGrant,
   }) {
     return SessionSecrets(
       accessToken: accessToken ?? this.accessToken,
       refreshToken: refreshToken ?? this.refreshToken,
       x25519Private: x25519Private ?? this.x25519Private,
       ed25519Private: ed25519Private ?? this.ed25519Private,
+      deviceGrant: deviceGrant ?? this.deviceGrant,
     );
   }
 
@@ -40,6 +44,7 @@ class SessionSecrets {
     'refresh': refreshToken,
     'x25519_private': x25519Private,
     'ed25519_private': ed25519Private,
+    if (deviceGrant != null) 'device_grant': deviceGrant,
   };
 
   factory SessionSecrets.fromJson(Map<String, dynamic> json) {
@@ -48,6 +53,7 @@ class SessionSecrets {
       refreshToken: json['refresh']?.toString() ?? '',
       x25519Private: json['x25519_private']?.toString() ?? '',
       ed25519Private: json['ed25519_private']?.toString() ?? '',
+      deviceGrant: json['device_grant']?.toString(),
     );
   }
 }

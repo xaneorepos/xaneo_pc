@@ -3,6 +3,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 
 import '../services/api_service.dart';
 import '../services/runtime_translations.dart';
+import 'xb_display_name.dart';
 import 'base_custom_modal.dart';
 
 typedef ForwardTargetLoader = Future<List<Map<String, dynamic>>> Function();
@@ -239,8 +240,10 @@ class _ForwardMessageModalState
                         borderRadius: BorderRadius.circular(12 * scale),
                       ),
                       leading: _ForwardAvatar(target: target, size: 42 * scale),
-                      title: Text(
+                      title: XbDisplayName(
                         name,
+                        dio: ApiService().dio,
+                        person: type == 'personal' && target['person'] is Map ? target['person'] as Map : null,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(

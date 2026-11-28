@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../l10n/appearance_strings.dart';
 import '../models/xnx_theme.dart';
 import 'xnx_import_tile.dart';
+import 'custom_toast.dart';
 
 typedef XnxColorPicker =
     Future<Color?> Function(BuildContext context, Color initial, String title);
@@ -61,12 +62,10 @@ class XnxThemeEditor extends StatelessWidget {
       await onApply(updated.toSource());
     } catch (error) {
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              AppearanceStrings.of(context).get('applyError', error),
-            ),
-          ),
+        CustomToast.show(
+          context,
+          AppearanceStrings.of(context).get('applyError', error),
+          type: ToastType.error,
         );
       }
     }
@@ -89,20 +88,18 @@ class XnxThemeEditor extends StatelessWidget {
         bytes: Uint8List.fromList(utf8.encode(source)),
       );
       if (path != null && context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(AppearanceStrings.of(context).get('exportSuccess')),
-          ),
+        CustomToast.show(
+          context,
+          AppearanceStrings.of(context).get('exportSuccess'),
+          type: ToastType.success,
         );
       }
     } catch (error) {
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              AppearanceStrings.of(context).get('exportError', error),
-            ),
-          ),
+        CustomToast.show(
+          context,
+          AppearanceStrings.of(context).get('exportError', error),
+          type: ToastType.error,
         );
       }
     }
@@ -145,10 +142,10 @@ class XnxThemeEditor extends StatelessWidget {
     final value = raw.trim();
     final digits = value.startsWith('#') ? value.substring(1) : value;
     if (!RegExp(r'^[0-9a-fA-F]{6}$').hasMatch(digits)) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(AppearanceStrings.of(context).get('invalidHex')),
-        ),
+      CustomToast.show(
+        context,
+        AppearanceStrings.of(context).get('invalidHex'),
+        type: ToastType.warning,
       );
       return;
     }

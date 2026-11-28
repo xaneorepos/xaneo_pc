@@ -7,27 +7,31 @@ class XbSubscriptionService {
 
   final ApiService _api = ApiService();
 
-  Future<XbSubscriptionStatus?> getStatus() async {
-    final response = await _api.getXbSubscriptionStatus();
-    if (response.success && response.data != null) {
-      return XbSubscriptionStatus.fromJson(response.data!);
-    }
-    return null;
+  Future<XbSubscriptionStatus?> getStatus({String? orderId}) async {
+    final response = await _api.getXbSubscriptionStatus(orderId: orderId);
+    return response.success && response.data != null
+        ? XbSubscriptionStatus.fromJson(response.data!)
+        : null;
   }
 
-  Future<String?> checkout(String plan) async {
-    final response = await _api.createXbSubscriptionCheckout(plan);
-    if (response.success && response.data != null) {
-      final payUrl = response.data!['pay_url']?.toString();
-      if (payUrl != null && payUrl.isNotEmpty) {
-        return payUrl;
-      }
-    }
-    return null;
+  Future<String?> getVerifiedReceiptEmail() async {
+    final profile = await _api.getProfile();
+    if (!profile.success || profile.data?['email_verified'] != true)
+      return null;
+    final email = profile.data?['email'];
+    return email is String && email.trim().isNotEmpty ? email.trim() : null;
   }
 
-  Future<bool> stopAutoRenewal() async {
-    final response = await _api.stopXbSubscription();
-    return response.success;
+  Future<XbCheckout> checkout(String plan, {String? receiptEmail}) async {
+    final response = await _api.createXbSubscriptionCheckout(
+      plan,
+      receiptEmail: receiptEmail,
+    );
+    if (!response.success || response.data == null) {
+      throw XbCheckoutException(
+        response.data?['error']?.toString() ?? 'checkout_unavailable',
+      );
+    }
+    return XbCheckout.fromJson(response.data!);
   }
 }

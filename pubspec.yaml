@@ -1,7 +1,7 @@
 name: xaneo
 description: "Xaneo PC - Desktop application with onboarding"
 publish_to: 'none'
-version: 1.0.14+14
+version: 1.2.0+14
 
 environment:
   sdk: ^3.9.0
@@ -84,6 +84,8 @@ dependencies:
   dbus: ^0.7.15
   smtc_windows: ^1.1.0
   flutter_colorpicker: ^1.1.0
+  flutter_markdown_plus: ^1.0.12
+  markdown: ^7.3.1
 
 dev_dependencies:
   flutter_test:
@@ -95,6 +97,7 @@ flutter:
   uses-material-design: true
 
   assets:
+    - assets/xb/
     - assets/animations/
     - assets/logo.png
     - assets/onboarding_bear.png

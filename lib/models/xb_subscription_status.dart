@@ -1,54 +1,69 @@
 class XbSubscriptionStatus {
-  final bool ok;
-  final String? checkoutMode; // 'live' | 'sandbox'
-  final String? plan; // 'month' | 'year'
-  final String? state; // 'new' | 'active' | 'stop'
-  final String? billingStatus; // 'consent_pending' | 'enabled' | 'stop_pending' | 'stopped'
-  final String? payUrl;
-  final bool checkoutPaid;
-  final bool canStop;
-  final DateTime? activeUntil;
-  final bool isTestActive;
-
   const XbSubscriptionStatus({
-    required this.ok,
-    this.checkoutMode,
-    this.plan,
-    this.state,
-    this.billingStatus,
-    this.payUrl,
-    this.checkoutPaid = false,
-    this.canStop = false,
+    required this.active,
+    required this.checkoutAvailable,
+    required this.receiptEmailRequired,
+    required this.maxFileSize,
     this.activeUntil,
-    this.isTestActive = false,
+    this.checkoutMode,
+    this.paymentStatus,
   });
 
-  bool get isActive =>
-      activeUntil != null && activeUntil!.isAfter(DateTime.now());
+  final bool active;
+  final bool checkoutAvailable;
+  final bool receiptEmailRequired;
+  final int maxFileSize;
+  final DateTime? activeUntil;
+  final String? checkoutMode;
+  final String? paymentStatus;
 
-  bool get isAutoRenewActive =>
-      state == 'active' || billingStatus == 'enabled';
-
-  bool get isStopPending => billingStatus == 'stop_pending';
+  bool get isActive => active && activeUntil?.isAfter(DateTime.now()) == true;
 
   factory XbSubscriptionStatus.fromJson(Map<String, dynamic> json) {
-    DateTime? parsedDate;
-    final dateStr = json['active_until']?.toString();
-    if (dateStr != null && dateStr.isNotEmpty) {
-      parsedDate = DateTime.tryParse(dateStr)?.toLocal();
-    }
-
     return XbSubscriptionStatus(
-      ok: json['ok'] == true,
-      checkoutMode: json['checkout_mode']?.toString(),
-      plan: json['plan']?.toString(),
-      state: json['state']?.toString(),
-      billingStatus: json['billing_status']?.toString(),
-      payUrl: json['pay_url']?.toString(),
-      checkoutPaid: json['checkout_paid'] == true,
-      canStop: json['can_stop'] == true,
-      activeUntil: parsedDate,
-      isTestActive: json['is_test_active'] == true,
+      active: json['is_active'] == true,
+      checkoutAvailable: json['checkout_available'] == true,
+      receiptEmailRequired: json['receipt_email_required'] == true,
+      maxFileSize: json['max_file_size'] as int? ?? 4 * 1024 * 1024 * 1024,
+      activeUntil: DateTime.tryParse(
+        json['active_until']?.toString() ?? '',
+      )?.toLocal(),
+      checkoutMode: json['checkout_mode'] as String?,
+      paymentStatus: json['payment_status'] as String?,
     );
   }
+}
+
+class XbCheckout {
+  const XbCheckout(this.orderId, this.payUrl);
+
+  final String orderId;
+  final Uri? payUrl;
+
+  factory XbCheckout.fromJson(Map<String, dynamic> json) {
+    final id = json['order_id'] as String;
+    if (!RegExp(r'^xb_[a-f0-9]{32}$').hasMatch(id)) {
+      throw const FormatException('Invalid checkout order');
+    }
+    final rawUrl = json['pay_url'] as String?;
+    final url = rawUrl == null ? null : Uri.parse(rawUrl);
+    if (url != null &&
+        (url.scheme != 'https' ||
+            url.userInfo.isNotEmpty ||
+            url.port != 443 ||
+            !const {
+              'yoomoney.ru',
+              'yookassa.ru',
+              'www.yookassa.ru',
+            }.contains(url.host))) {
+      throw const FormatException('Invalid payment URL');
+    }
+    return XbCheckout(id, url);
+  }
+}
+
+class XbCheckoutException implements Exception {
+  const XbCheckoutException(this.code);
+
+  final String code;
 }

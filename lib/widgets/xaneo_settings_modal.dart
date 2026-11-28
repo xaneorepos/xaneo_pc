@@ -12,6 +12,7 @@ import '../providers/locale_provider.dart';
 import '../providers/appearance_provider.dart';
 import '../models/message_color_presets.dart';
 import '../services/api_service.dart';
+import '../services/privacy_settings_state.dart';
 import '../services/account_service.dart';
 import '../services/update_service.dart';
 import '../models/app_version_info.dart';
@@ -24,7 +25,10 @@ import '../l10n/app_localizations.dart';
 import '../l10n/appearance_strings.dart';
 import '../l10n/xb_subscription_localizations.dart';
 import '../services/runtime_translations.dart';
+import 'xb_display_name.dart';
+import 'xb_personalization.dart';
 import 'xb_subscription_modal.dart';
+import 'custom_toast.dart';
 
 // ─── Описание раздела настроек ──────────────────────────────────────────────
 
@@ -47,6 +51,7 @@ class _SettingsSection {
 // Разделы только для авторизованных пользователей
 List<_SettingsSection> _getAccountSections(BuildContext context) {
   final l10n = AppLocalizations.of(context);
+  final xb = XbSubscriptionLocalizations.of(context);
   return [
     _SettingsSection(
       id: 'personal',
@@ -60,6 +65,20 @@ List<_SettingsSection> _getAccountSections(BuildContext context) {
       icon: Icons.person_rounded,
       gradient: const [Color(0xFF2563EB), Color(0xFF1D4ED8)],
     ),
+    if (FeatureFlags.xbSubscriptionEnabled)
+      _SettingsSection(
+        id: 'nameEmoji',
+        title: xb.text('messenger.premium.nameEmojiSettingsTitle'),
+        description: xb.text('messenger.premium.nameEmojiSettingsSubtitle'),
+        icon: Icons.emoji_emotions_outlined,
+      ),
+    if (FeatureFlags.xbSubscriptionEnabled)
+      _SettingsSection(
+        id: 'xbAppearance',
+        title: xb.text('messenger.premium.appearanceSettingsTitle'),
+        description: xb.text('messenger.premium.appearanceSettingsSubtitle'),
+        icon: Icons.auto_awesome_rounded,
+      ),
     _SettingsSection(
       id: 'privacy',
       title:
@@ -319,17 +338,12 @@ class _XaneoSettingsModalState
   bool _autoSleep = true;
 
   // ── Privacy ──────────────────────────────────────────────────────────────
-  String _whoCanMessage = 'all';
-  String _whoCanCall = 'all';
-  String _whoCanRecordVoice = 'all';
-  String _whoCanSendFiles = 'all';
-  String _whoCanInvite = 'all';
-  String _whoSeesNickname = 'all';
-  String _whoSeesAvatar = 'all';
-  String _whoSeesBirthday = 'all';
-  String _whoSeesOnlineTime = 'all';
+  late final _privacy = PrivacySettingsState(
+    ApiService.baseUrl,
+    widget.currentUser?['id']?.toString(),
+  );
   bool _privacyLoading = false;
-  bool _privacyLoaded = false; // флаг: загружали ли уже
+  bool _privacyRequested = false;
   bool _privacySaving = false;
   String? _privacyError;
 
@@ -885,72 +899,57 @@ class _XaneoSettingsModalState
   }
 
   Future<void> _loadPrivacySettings() async {
-    if (_privacyLoading) return;
     setState(() {
       _privacyLoading = true;
       _privacyError = null;
     });
+    await _privacy.readCache();
+    if (!mounted) return;
+    setState(() {});
     try {
-      final res = await ApiService().dio.get('/user/privacy-settings/');
-      final d = res.data?['privacy_settings'] ?? res.data ?? {};
-      if (mounted) {
-        setState(() {
-          _whoCanMessage = d['who_can_message'] ?? 'all';
-          _whoCanCall = d['who_can_call'] ?? 'all';
-          _whoCanRecordVoice = d['who_can_record_voice'] ?? 'all';
-          _whoCanSendFiles = d['who_can_send_files'] ?? 'all';
-          _whoCanInvite = d['who_can_invite'] ?? 'all';
-          _whoSeesNickname = d['who_sees_nickname'] ?? 'all';
-          _whoSeesAvatar = d['who_sees_avatar'] ?? 'all';
-          _whoSeesBirthday = d['who_sees_birthday'] ?? 'all';
-          _whoSeesOnlineTime = d['who_sees_online_time'] ?? 'all';
-          _privacyLoading = false;
-          _privacyLoaded = true;
-        });
+      final response = await ApiService().dio.get('/user/privacy-settings/');
+      if (response.statusCode != 200 ||
+          !_privacy.applySnapshot(response.data)) {
+        throw const FormatException('Invalid privacy settings');
       }
-    } catch (e) {
+      await _privacy.writeCache();
+    } catch (_) {
       if (mounted) {
-        setState(() {
-          _privacyLoading = false;
-          _privacyLoaded = true;
-          _privacyError =
-              (AppLocalizations.of(context)?.neUdalosZagruzitNastroyki_f753 ??
-              'Fallback');
-        });
+        _privacyError =
+            AppLocalizations.of(context)?.neUdalosZagruzitNastroyki_f753 ??
+            'Could not load settings';
       }
+    } finally {
+      if (mounted) setState(() => _privacyLoading = false);
     }
   }
 
   Future<void> _savePrivacySettings() async {
+    if (_privacyLoading || _privacySaving || !_privacy.hasChanges) return;
+    final changes = _privacy.changes;
     setState(() {
       _privacySaving = true;
       _privacyError = null;
     });
     try {
-      await ApiService().dio.patch(
+      final response = await ApiService().dio.patch(
         '/user/privacy-settings/',
-        data: {
-          'who_can_message': _whoCanMessage,
-          'who_can_call': _whoCanCall,
-          'who_can_record_voice': _whoCanRecordVoice,
-          'who_can_send_files': _whoCanSendFiles,
-          'who_can_invite': _whoCanInvite,
-          'who_sees_nickname': _whoSeesNickname,
-          'who_sees_avatar': _whoSeesAvatar,
-          'who_sees_birthday': _whoSeesBirthday,
-          'who_sees_online_time': _whoSeesOnlineTime,
-        },
+        data: changes,
       );
-      if (mounted) setState(() => _privacySaving = false);
+      final status = response.statusCode ?? 0;
+      if (status < 200 || status >= 300) {
+        throw StateError('Privacy settings were not saved');
+      }
+      _privacy.confirmSave(changes, response.data);
+      await _privacy.writeCache();
     } catch (_) {
       if (mounted) {
-        setState(() {
-          _privacySaving = false;
-          _privacyError =
-              (AppLocalizations.of(context)?.oshibkaSohraneniya_0387 ??
-              'Fallback');
-        });
+        _privacyError =
+            AppLocalizations.of(context)?.oshibkaSohraneniya_0387 ??
+            'Could not save settings';
       }
+    } finally {
+      if (mounted) setState(() => _privacySaving = false);
     }
   }
 
@@ -1842,24 +1841,11 @@ class _XaneoSettingsModalState
   // ── Privacy ──────────────────────────────────────────────────────────────────
 
   Widget _buildPrivacy(bool isDark, double scale) {
-    // Загружаем один раз при первом открытии секции
-    if (!_privacyLoaded && !_privacyLoading) {
-      _privacyLoaded = true;
+    if (!_privacyRequested) {
+      _privacyRequested = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _loadPrivacySettings();
       });
-    }
-
-    if (_privacyLoading) {
-      return Center(
-        child: Padding(
-          padding: EdgeInsets.symmetric(vertical: 32 * scale),
-          child: CircularProgressIndicator(
-            color: const Color(0xFF2563EB),
-            strokeWidth: 2,
-          ),
-        ),
-      );
     }
 
     final l10n = AppLocalizations.of(context);
@@ -1896,55 +1882,55 @@ class _XaneoSettingsModalState
               l10n?.whoCanMessage ??
               (AppLocalizations.of(context)?.ktoMozhetPisatSoobscheniya_4645 ??
                   'Fallback'),
-          value: _whoCanMessage,
+          value: _privacy['who_can_message'],
           options: options,
           isDark: isDark,
           scale: scale,
-          onChanged: (v) => setState(() => _whoCanMessage = v),
+          onChanged: (v) => setState(() => _privacy.edit('who_can_message', v)),
         ),
         _dropdownRow(
           label:
               l10n?.whoCanCall ??
               (AppLocalizations.of(context)?.ktoMozhetZvonit_c427 ??
                   'Fallback'),
-          value: _whoCanCall,
+          value: _privacy['who_can_call'],
           options: options,
           isDark: isDark,
           scale: scale,
-          onChanged: (v) => setState(() => _whoCanCall = v),
+          onChanged: (v) => setState(() => _privacy.edit('who_can_call', v)),
         ),
         _dropdownRow(
           label:
               l10n?.whoCanRecordVoice ??
               (AppLocalizations.of(context)?.ktoMozhetZapisyvatGolosovye_c69a ??
                   'Fallback'),
-          value: _whoCanRecordVoice,
+          value: _privacy['who_can_record_voice'],
           options: options,
           isDark: isDark,
           scale: scale,
-          onChanged: (v) => setState(() => _whoCanRecordVoice = v),
+          onChanged: (v) => setState(() => _privacy.edit('who_can_record_voice', v)),
         ),
         _dropdownRow(
           label:
               l10n?.whoCanSendFiles ??
               (AppLocalizations.of(context)?.ktoMozhetOtpravlyatFayly_2e40 ??
                   'Fallback'),
-          value: _whoCanSendFiles,
+          value: _privacy['who_can_send_files'],
           options: options,
           isDark: isDark,
           scale: scale,
-          onChanged: (v) => setState(() => _whoCanSendFiles = v),
+          onChanged: (v) => setState(() => _privacy.edit('who_can_send_files', v)),
         ),
         _dropdownRow(
           label:
               l10n?.whoCanInvite ??
               (AppLocalizations.of(context)?.ktoMozhetPriglashatVGruppy_cdc0 ??
                   'Fallback'),
-          value: _whoCanInvite,
+          value: _privacy['who_can_invite'],
           options: options,
           isDark: isDark,
           scale: scale,
-          onChanged: (v) => setState(() => _whoCanInvite = v),
+          onChanged: (v) => setState(() => _privacy.edit('who_can_invite', v)),
         ),
         SizedBox(height: 16 * scale),
         _sectionHeader(
@@ -1960,35 +1946,35 @@ class _XaneoSettingsModalState
               l10n?.whoSeesNickname ??
               (AppLocalizations.of(context)?.ktoViditMoyNikneym_54b8 ??
                   'Fallback'),
-          value: _whoSeesNickname,
+          value: _privacy['who_sees_nickname'],
           options: options,
           isDark: isDark,
           scale: scale,
-          onChanged: (v) => setState(() => _whoSeesNickname = v),
+          onChanged: (v) => setState(() => _privacy.edit('who_sees_nickname', v)),
         ),
         _dropdownRow(
           label: l10n?.whoSeesAvatar ?? 'Кто видит мой аватар',
-          value: _whoSeesAvatar,
+          value: _privacy['who_sees_avatar'],
           options: options,
           isDark: isDark,
           scale: scale,
-          onChanged: (v) => setState(() => _whoSeesAvatar = v),
+          onChanged: (v) => setState(() => _privacy.edit('who_sees_avatar', v)),
         ),
         _dropdownRow(
           label: l10n?.whoSeesBirthday ?? 'Кто видит мой день рождения',
-          value: _whoSeesBirthday,
+          value: _privacy['who_sees_birthday'],
           options: options,
           isDark: isDark,
           scale: scale,
-          onChanged: (v) => setState(() => _whoSeesBirthday = v),
+          onChanged: (v) => setState(() => _privacy.edit('who_sees_birthday', v)),
         ),
         _dropdownRow(
           label: l10n?.whoSeesOnlineTime ?? 'Кто видит время моей активности',
-          value: _whoSeesOnlineTime,
+          value: _privacy['who_sees_online_time'],
           options: options,
           isDark: isDark,
           scale: scale,
-          onChanged: (v) => setState(() => _whoSeesOnlineTime = v),
+          onChanged: (v) => setState(() => _privacy.edit('who_sees_online_time', v)),
         ),
         SizedBox(height: 18 * scale),
         if (_privacyError != null) _errorBanner(_privacyError!, isDark, scale),
@@ -1998,7 +1984,9 @@ class _XaneoSettingsModalState
               : (l10n?.save ?? 'Сохранить'),
           isDark: isDark,
           scale: scale,
-          onTap: _privacySaving ? null : _savePrivacySettings,
+          onTap: _privacyLoading || _privacySaving || !_privacy.hasChanges
+              ? null
+              : _savePrivacySettings,
         ),
       ],
     );
@@ -2046,9 +2034,11 @@ class _XaneoSettingsModalState
       _loadPcContacts();
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(
+        CustomToast.show(
           context,
-        ).showSnackBar(SnackBar(content: Text('Ошибка удаления контакта: $e')));
+          'Ошибка удаления контакта: $e',
+          type: ToastType.error,
+        );
       }
     }
   }
@@ -2172,10 +2162,10 @@ class _XaneoSettingsModalState
                   _loadPcContacts();
                 } catch (e) {
                   if (mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text('Не удалось добавить контакт: $e'),
-                      ),
+                    CustomToast.show(
+                      context,
+                      'Не удалось добавить контакт: $e',
+                      type: ToastType.error,
                     );
                   }
                 }
@@ -2323,8 +2313,10 @@ class _XaneoSettingsModalState
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(
+                          XbDisplayName(
                             displayName,
+                            dio: ApiService().dio,
+                            person: xbContactPerson(item),
                             style: TextStyle(
                               fontSize: 14 * scale,
                               fontWeight: FontWeight.w600,
@@ -2850,8 +2842,10 @@ class _XaneoSettingsModalState
       await appearance.setCustomWallpaperFromPickedFile(path);
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(AppearanceStrings.of(context).get('wallpaperError', e))),
+        CustomToast.show(
+          context,
+          AppearanceStrings.of(context).get('wallpaperError', e),
+          type: ToastType.error,
         );
       }
     }
@@ -3499,8 +3493,10 @@ class _XaneoSettingsModalState
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
+                XbDisplayName(
                   firstName,
+                  dio: ApiService().dio,
+                  person: widget.currentUser,
                   style: TextStyle(
                     fontSize: 16 * scale,
                     fontWeight: FontWeight.w700,
@@ -3635,9 +3631,25 @@ class _XaneoSettingsModalState
       cursor: SystemMouseCursors.click,
       child: GestureDetector(
         onTap: () {
-          if (section.id == 'xb') {
-            XbSubscriptionModal.show(context: context);
-            return;
+          switch (section.id) {
+            case 'xb':
+              XbSubscriptionModal.show(context: context);
+              return;
+            case 'xbAppearance':
+              showXbAppearanceEditor(context, ApiService().dio);
+              return;
+            case 'nameEmoji':
+              showXbNameEmojiEditor(
+                context,
+                ApiService().dio,
+                onSaved: (id, values) {
+                  final user = widget.currentUser;
+                  if (user?['id']?.toString() != id || !mounted) return;
+                  setState(() => user!['name_emojis'] = values);
+                  widget.onProfileChanged?.call();
+                },
+              );
+              return;
           }
           setState(() => _activeSection = section.id);
           if (section.id == 'security') _loadSecurity();
@@ -3831,7 +3843,7 @@ class _XaneoSettingsModalState
 
   Widget _dropdownRow({
     required String label,
-    required String value,
+    required String? value,
     required List<(String, String)> options,
     required bool isDark,
     required double scale,
@@ -3853,7 +3865,7 @@ class _XaneoSettingsModalState
           XaneoCustomDropdown(
             value: value,
             options: options,
-            onChanged: onChanged,
+            onChanged: _privacySaving ? null : onChanged,
             isDark: isDark,
             scale: scale,
           ),
@@ -4163,9 +4175,9 @@ class _XaneoSettingsModalState
 // ─── Кастомный выпадающий список (Dropdown) Xaneo ───────────────────────────
 
 class XaneoCustomDropdown extends StatefulWidget {
-  final String value;
+  final String? value;
   final List<(String, String)> options;
-  final ValueChanged<String> onChanged;
+  final ValueChanged<String>? onChanged;
   final bool isDark;
   final double scale;
 
@@ -4249,7 +4261,7 @@ class _XaneoCustomDropdownState extends State<XaneoCustomDropdown> {
                 minWidth: math.max(150 * scale, buttonSize.width),
                 onSelect: (val) {
                   _closeDropdown();
-                  widget.onChanged(val);
+                  widget.onChanged?.call(val);
                 },
               ),
             ),
@@ -4265,7 +4277,7 @@ class _XaneoCustomDropdownState extends State<XaneoCustomDropdown> {
     final isDark = widget.isDark;
     final selectedOption = widget.options.firstWhere(
       (o) => o.$1 == widget.value,
-      orElse: () => widget.options.isNotEmpty ? widget.options.first : ('', ''),
+      orElse: () => ('', '—'),
     );
 
     return CompositedTransformTarget(
@@ -4275,7 +4287,7 @@ class _XaneoCustomDropdownState extends State<XaneoCustomDropdown> {
         onEnter: (_) => setState(() => _isHovered = true),
         onExit: (_) => setState(() => _isHovered = false),
         child: GestureDetector(
-          onTap: _toggleDropdown,
+          onTap: widget.onChanged == null ? null : _toggleDropdown,
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 150),
             padding: EdgeInsets.symmetric(
@@ -4343,7 +4355,7 @@ class _XaneoCustomDropdownState extends State<XaneoCustomDropdown> {
 
 class _XaneoDropdownMenuOverlay extends StatefulWidget {
   final List<(String, String)> options;
-  final String selectedValue;
+  final String? selectedValue;
   final bool isDark;
   final double scale;
   final double minWidth;

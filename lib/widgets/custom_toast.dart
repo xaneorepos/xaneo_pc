@@ -1,104 +1,83 @@
 import 'dart:async';
 import 'dart:ui';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+
+import '../models/message_color_presets.dart';
+import '../providers/appearance_provider.dart';
 import '../providers/scale_provider.dart';
+import '../providers/theme_provider.dart';
 
 enum ToastType { info, success, error, warning }
 
-/// Премиальный Toast-виджет в стиле веб-клиента xaneomain (стиль "Black Raven")
 class CustomToast {
-  static OverlayEntry? _overlayEntry;
-  static Timer? _timer;
-  static final GlobalKey<_ToastWidgetState> _toastKey = GlobalKey<_ToastWidgetState>();
+  static OverlayEntry? _visible;
+  static Object? _pending;
 
   static void show(
     BuildContext context,
     String message, {
     ToastType type = ToastType.info,
     Duration duration = const Duration(seconds: 3),
+    bool useXnx = true,
   }) {
-    if (_overlayEntry != null) {
-      _timer?.cancel();
-      _timer = null;
+    final overlay = Overlay.maybeOf(context, rootOverlay: true);
+    if (overlay == null) return;
+    final request = Object();
+    _pending = request;
+    final binding = WidgetsBinding.instance;
+    binding.addPostFrameCallback((_) {
+      if (!identical(_pending, request)) return;
+      _pending = null;
+      if (!overlay.mounted) return;
 
-      final state = _toastKey.currentState;
-      if (state != null) {
-        state.dismiss(() {
-          _overlayEntry?.remove();
-          _overlayEntry = null;
-          _showNewToast(context, message, type, duration);
-        });
-        return;
-      } else {
-        _overlayEntry?.remove();
-        _overlayEntry = null;
-      }
-    }
-
-    _showNewToast(context, message, type, duration);
-  }
-
-  static void _showNewToast(
-    BuildContext context,
-    String message,
-    ToastType type,
-    Duration duration,
-  ) {
-    final scaleProvider = Provider.of<ScaleProvider>(context, listen: false);
-    final scale = scaleProvider.scale;
-
-    _overlayEntry = OverlayEntry(
-      builder: (context) => _ToastWidget(
-        key: _toastKey,
-        message: message,
-        type: type,
-        scale: scale,
-      ),
-    );
-
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!context.mounted) return;
-      
-      final overlay = Navigator.of(context).overlay;
-      if (overlay != null) {
-        overlay.insert(_overlayEntry!);
-
-        _timer = Timer(duration, () {
-          hide();
-        });
-      }
+      _removeVisible();
+      late final OverlayEntry entry;
+      entry = OverlayEntry(
+        builder: (_) => _ToastWidget(
+          message: message,
+          type: type,
+          duration: duration,
+          useXnx: useXnx,
+          onDismiss: () {
+            if (identical(_visible, entry)) _removeVisible();
+          },
+        ),
+      );
+      overlay.insert(entry);
+      _visible = entry;
     });
+    binding.ensureVisualUpdate();
   }
 
   static void hide() {
-    _timer?.cancel();
-    _timer = null;
+    _pending = null;
+    _removeVisible();
+  }
 
-    final state = _toastKey.currentState;
-    if (state != null) {
-      state.dismiss(() {
-        _overlayEntry?.remove();
-        _overlayEntry = null;
-      });
-    } else {
-      _overlayEntry?.remove();
-      _overlayEntry = null;
-    }
+  static void _removeVisible() {
+    final entry = _visible;
+    _visible = null;
+    entry?.remove();
+    entry?.dispose();
   }
 }
 
 class _ToastWidget extends StatefulWidget {
-  final String message;
-  final ToastType type;
-  final double scale;
-
   const _ToastWidget({
-    super.key,
     required this.message,
     required this.type,
-    required this.scale,
+    required this.duration,
+    required this.useXnx,
+    required this.onDismiss,
   });
+
+  final String message;
+  final ToastType type;
+  final Duration duration;
+  final bool useXnx;
+  final VoidCallback onDismiss;
 
   @override
   State<_ToastWidget> createState() => _ToastWidgetState();
@@ -106,9 +85,10 @@ class _ToastWidget extends StatefulWidget {
 
 class _ToastWidgetState extends State<_ToastWidget>
     with SingleTickerProviderStateMixin {
-  late AnimationController _controller;
-  late Animation<double> _fadeAnimation;
-  late Animation<Offset> _slideAnimation;
+  late final AnimationController _controller;
+  late final Animation<double> _fade;
+  late final Animation<Offset> _slide;
+  late final Timer _timer;
 
   @override
   void initState() {
@@ -117,161 +97,172 @@ class _ToastWidgetState extends State<_ToastWidget>
       duration: const Duration(milliseconds: 300),
       vsync: this,
     );
-
-    _fadeAnimation = Tween<double>(
-      begin: 0.0,
-      end: 1.0,
-    ).animate(CurvedAnimation(
-      parent: _controller,
-      curve: const Cubic(0.4, 0.0, 0.2, 1.0),
-    ));
-
-    _slideAnimation = Tween<Offset>(
-      begin: const Offset(0, 0.3),
-      end: Offset.zero,
-    ).animate(CurvedAnimation(
-      parent: _controller,
-      curve: const Cubic(0.4, 0.0, 0.2, 1.0),
-    ));
-
+    _fade = _controller.drive(CurveTween(curve: Curves.ease));
+    _slide = _fade.drive(Tween(begin: const Offset(0, .3), end: Offset.zero));
     _controller.forward();
-  }
-
-  void dismiss(VoidCallback onAnimationComplete) {
-    if (!mounted) {
-      onAnimationComplete();
-      return;
-    }
-    _controller.reverse().then((_) {
-      if (mounted) {
-        onAnimationComplete();
-      }
+    _timer = Timer(widget.duration, () {
+      _controller.reverse().then((_) {
+        if (mounted) widget.onDismiss();
+      });
     });
   }
 
   @override
   void dispose() {
+    _timer.cancel();
     _controller.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    Color typeColor = Colors.white;
-    IconData? iconData;
-    bool hasLeftBorder = false;
+    final theme = context.watch<ThemeProvider?>();
+    final appearance = context.watch<AppearanceProvider?>();
+    final scale = context.watch<ScaleProvider?>()?.scale ?? 1.0;
+    final xnx = widget.useXnx ? theme?.xnxTheme : null;
+    final isDark =
+        theme?.isDarkMode ?? Theme.of(context).brightness == Brightness.dark;
+    Color? color(String field) => xnx?.color(
+      'toast-${widget.type.name}-$field',
+      isDark,
+      cssHexAlpha: true,
+    );
 
-    switch (widget.type) {
-      case ToastType.success:
-        typeColor = const Color(0xFF44FF44);
-        iconData = Icons.check_circle_outline_rounded;
-        hasLeftBorder = true;
-        break;
-      case ToastType.error:
-        typeColor = const Color(0xFFFF4444);
-        iconData = Icons.error_outline_rounded;
-        hasLeftBorder = true;
-        break;
-      case ToastType.warning:
-        typeColor = const Color(0xFFFFB300);
-        iconData = Icons.warning_amber_rounded;
-        hasLeftBorder = true;
-        break;
-      case ToastType.info:
-        typeColor = Colors.white54;
-        iconData = Icons.info_outline_rounded;
-        hasLeftBorder = false;
-        break;
+    final bg = color('bg');
+    final text = color('text');
+    final border = color('border');
+    final icon = color('icon');
+    final hasCustomColors = [
+      bg,
+      text,
+      border,
+      icon,
+    ].any((color) => color != null);
+    final raven =
+        !hasCustomColors &&
+        (!widget.useXnx ||
+            appearance?.notificationStyle == NotificationStyle.raven);
+    final (iconData, accent) = switch (widget.type) {
+      ToastType.success => (
+        Icons.check_circle_outline_rounded,
+        raven ? const Color(0xFF44FF44) : const Color(0xFF4CAF50),
+      ),
+      ToastType.warning => (
+        Icons.warning_amber_rounded,
+        raven ? const Color(0xFFFFB300) : const Color(0xFFFF9800),
+      ),
+      ToastType.error => (
+        Icons.error_outline_rounded,
+        raven ? const Color(0xFFFF4444) : const Color(0xFFF44336),
+      ),
+      ToastType.info => (
+        Icons.info_outline_rounded,
+        raven ? Colors.white54 : const Color(0xFF2196F3),
+      ),
+    };
+    final background =
+        bg ??
+        (raven
+            ? const Color(0xE6000000)
+            : accent.withValues(
+                alpha: widget.type == ToastType.warning ? .93 : .9,
+              ));
+    final frame = border ?? (raven ? const Color(0x1AFFFFFF) : accent);
+    final hasStripe = !raven || widget.type != ToastType.info;
+    final radius = BorderRadius.circular((raven ? 25 : 12) * scale);
+
+    Widget card = Stack(
+      children: [
+        DecoratedBox(
+          decoration: BoxDecoration(color: background),
+          child: Padding(
+            padding: EdgeInsetsDirectional.fromSTEB(
+              (hasStripe ? 20 : 16) * scale,
+              12 * scale,
+              16 * scale,
+              12 * scale,
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  iconData,
+                  color: icon ?? (raven ? accent : Colors.white),
+                  size: 16 * scale,
+                ),
+                SizedBox(width: 10 * scale),
+                Flexible(
+                  child: Text(
+                    widget.message,
+                    style: TextStyle(
+                      color: text ?? Colors.white,
+                      fontSize: 14 * scale,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (hasStripe)
+          PositionedDirectional(
+            start: 0,
+            top: 0,
+            bottom: 0,
+            width: 4 * scale,
+            child: ColoredBox(color: raven ? accent : frame),
+          ),
+      ],
+    );
+    if (raven) {
+      card = BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
+        child: card,
+      );
     }
-
-    final double scale = widget.scale;
 
     return Positioned(
       bottom: 24 * scale,
       left: 20 * scale,
       right: 20 * scale,
-      child: Center(
-        child: AnimatedBuilder(
-          animation: _controller,
-          builder: (context, child) {
-            return FadeTransition(
-              opacity: _fadeAnimation,
-              child: SlideTransition(
-                position: _slideAnimation,
-                child: child,
-              ),
-            );
-          },
-          child: Material(
-            color: Colors.transparent,
-            child: Container(
-              decoration: BoxDecoration(
-                boxShadow: [
-                  if (hasLeftBorder)
-                    BoxShadow(
-                      color: typeColor.withOpacity(0.15),
-                      blurRadius: 20,
-                      spreadRadius: 2,
-                    ),
-                  BoxShadow(
-                    color: Colors.black.withOpacity(0.5),
-                    blurRadius: 32,
-                    offset: const Offset(0, 8),
-                  ),
-                ],
-              ),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(25 * scale),
-                child: BackdropFilter(
-                  filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
-                  child: Container(
-                    decoration: BoxDecoration(
-                      color: const Color(0xE6000000), // rgba(0, 0, 0, 0.9)
-                      borderRadius: BorderRadius.circular(25 * scale),
-                      border: Border.all(
-                        color: const Color(0x1AFFFFFF), // rgba(255, 255, 255, 0.1)
-                        width: 1,
-                      ),
-                    ),
-                    child: IntrinsicHeight(
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          if (hasLeftBorder)
-                            Container(
-                              width: 4 * scale,
-                              color: typeColor,
+      child: IgnorePointer(
+        child: Center(
+          child: FadeTransition(
+            opacity: _fade,
+            child: SlideTransition(
+              position: _slide,
+              child: Semantics(
+                liveRegion: true,
+                child: Material(
+                  type: MaterialType.transparency,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: 500 * scale),
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        borderRadius: radius,
+                        boxShadow: [
+                          if (raven && hasStripe)
+                            BoxShadow(
+                              color: accent.withValues(alpha: .15),
+                              blurRadius: 20,
+                              spreadRadius: 2,
                             ),
-                          Padding(
-                            padding: EdgeInsets.symmetric(
-                              horizontal: 20 * scale,
-                              vertical: 12 * scale,
+                          BoxShadow(
+                            color: Colors.black.withValues(
+                              alpha: raven ? .5 : .3,
                             ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  iconData,
-                                  color: typeColor,
-                                  size: 16 * scale,
-                                ),
-                                SizedBox(width: 10 * scale),
-                                Flexible(
-                                  child: Text(
-                                    widget.message,
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 14 * scale,
-                                      fontFamily: null,
-                                      fontWeight: FontWeight.w400,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
+                            blurRadius: raven ? 32 : 16,
+                            offset: Offset(0, raven ? 8 : 4),
                           ),
                         ],
+                      ),
+                      child: DecoratedBox(
+                        position: DecorationPosition.foreground,
+                        decoration: BoxDecoration(
+                          border: Border.all(color: frame),
+                          borderRadius: radius,
+                        ),
+                        child: ClipRRect(borderRadius: radius, child: card),
                       ),
                     ),
                   ),

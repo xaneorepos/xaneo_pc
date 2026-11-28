@@ -10,6 +10,7 @@ import 'logger_service.dart';
 import 'secure_session_storage.dart';
 import '../utils/qr_request_helper.dart';
 import '../utils/ssl_helper.dart';
+import '../utils/xb_attachment_limit.dart';
 
 /// API сервис для Xaneo PC с поддержкой автоматического сохранения сессионных кук (через Dio)
 class ApiService {
@@ -26,6 +27,7 @@ class ApiService {
   Future<ApiResponse>? _refreshFuture;
   int? _refreshFutureGeneration;
   int _sessionGeneration = 0;
+  static const sessionCacheEpochKey = 'xaneoSessionCacheEpoch';
   bool _sessionCommitInProgress = false;
   bool _sessionExpiryInProgress = false;
   final SecureSessionStorage _secureStorage = SecureSessionStorage();
@@ -69,6 +71,7 @@ class ApiService {
 
   void invalidateSessionGeneration() {
     _sessionGeneration++;
+    _dio.options.extra[sessionCacheEpochKey] = _sessionGeneration;
     _refreshFuture = null;
     _refreshFutureGeneration = null;
   }
@@ -185,7 +188,9 @@ class ApiService {
           final isInteractiveAuthRequest =
               path.contains('/auth/mobile-login/') ||
               path.contains('/auth/send-tfa-code/') ||
-              path.contains('/auth/verify-tfa-code/');
+              path.contains('/auth/verify-tfa-code/') ||
+              path.contains('/auth/quick-login/') ||
+              path.contains('/auth/device-grant/revoke/');
           final isAuthFlowRequest = path.contains('/auth/');
           if (!options.headers.containsKey('Authorization') &&
               !isInteractiveAuthRequest &&
@@ -214,7 +219,9 @@ class ApiService {
             final isInteractiveAuthRequest =
                 path.contains('/auth/mobile-login/') ||
                 path.contains('/auth/send-tfa-code/') ||
-                path.contains('/auth/verify-tfa-code/');
+                path.contains('/auth/verify-tfa-code/') ||
+                path.contains('/auth/quick-login/') ||
+                path.contains('/auth/device-grant/revoke/');
             // Избегаем бесконечных циклов на эндпоинтах авторизации и обновления токена
             if (isInteractiveAuthRequest ||
                 path.contains('/auth/token/refresh/') ||
@@ -1403,8 +1410,23 @@ class ApiService {
     ProgressCallback? onSendProgress,
   }) async {
     try {
+      final size = await file.length();
       final options = await _getAuthOptions();
       options.contentType = 'multipart/form-data';
+      if (size > freeAttachmentLimit) {
+        await checkLargeAttachment(size, () async {
+          final response = await _dio.get(
+            '$_baseUrl/xb/subscription/status/',
+            options: await _getAuthOptions(),
+          );
+          final data = response.data;
+          return response.statusCode == 200 && data is Map
+              ? data['max_file_size'] as int?
+              : null;
+        });
+        options.sendTimeout = Duration.zero;
+        options.receiveTimeout = const Duration(minutes: 30);
+      }
 
       String fileName = file.path.split('/').last;
       if (Platform.isWindows) {
@@ -1442,6 +1464,53 @@ class ApiService {
       return _handleDioResponse(response);
     } catch (e) {
       return ApiResponse(success: false, error: 'Ошибка поиска: $e');
+    }
+  }
+
+  Future<ApiResponse> quickLogin(
+    String deviceGrant, {
+    String? challengeId,
+    String? code,
+  }) async {
+    try {
+      final response = await _dio.post(
+        '$_baseUrl/auth/quick-login/',
+        data: {
+          'client_type': 'pc',
+          'device_grant': deviceGrant,
+          if (challengeId != null) 'challenge_id': challengeId,
+          if (code != null) 'tfa_code': code,
+        },
+        options: _getOptions(contentType: 'application/json'),
+      );
+      return _handleDioResponse(response, isAuthRequest: true);
+    } catch (_) {
+      return ApiResponse(success: false);
+    }
+  }
+
+  Future<bool> revokeDeviceGrant(String deviceGrant) async {
+    try {
+      final response = await _dio.post(
+        '$_baseUrl/auth/device-grant/revoke/',
+        data: {'client_type': 'pc', 'device_grant': deviceGrant},
+        options: _getOptions(contentType: 'application/json'),
+      );
+      return response.statusCode == 200;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> clearExpiredSession() async {
+    await onBeforeLogout?.call();
+    await beginSessionCommit();
+    try {
+      await _secureStorage.clearActiveSession();
+      await clearCookies();
+    } finally {
+      onLogout?.call();
+      endSessionCommit();
     }
   }
 
@@ -2157,67 +2226,35 @@ class ApiService {
     }
   }
 
-  /// Получить статус подписки XB (GET /api/xb/subscription/status/)
-  Future<ApiResponse> getXbSubscriptionStatus() async {
+  Future<ApiResponse> getXbSubscriptionStatus({String? orderId}) async {
     try {
-      final options = await _getAuthOptions();
-      final uri = Uri.parse(_baseUrl);
-      final origin =
-          '${uri.scheme}://${uri.host}${uri.hasPort ? ':${uri.port}' : ''}';
       final response = await _dio.get(
-        '$origin/api/xb/subscription/status/',
-        options: options,
+        '$_baseUrl/xb/subscription/status/',
+        queryParameters: {if (orderId != null) 'order_id': orderId},
+        options: await _getAuthOptions(),
       );
       return _handleDioResponse(response);
-    } catch (e) {
-      return ApiResponse(
-        success: false,
-        error: 'Ошибка получения статуса подписки: $e',
-      );
+    } on DioException {
+      return ApiResponse(success: false);
     }
   }
 
-  /// Оформить подписку XB (POST /api/xb/subscription/checkout/)
-  Future<ApiResponse> createXbSubscriptionCheckout(String plan) async {
+  Future<ApiResponse> createXbSubscriptionCheckout(
+    String plan, {
+    String? receiptEmail,
+  }) async {
     try {
-      final options = await _getAuthOptions();
-      final uri = Uri.parse(_baseUrl);
-      final origin =
-          '${uri.scheme}://${uri.host}${uri.hasPort ? ':${uri.port}' : ''}';
       final response = await _dio.post(
-        '$origin/api/xb/subscription/checkout/',
-        data: {'plan': plan},
-        options: options,
+        '$_baseUrl/xb/subscription/checkout/',
+        data: {'plan': plan, if (receiptEmail != null) 'receipt_email': receiptEmail},
+        options: await _getAuthOptions(),
       );
       return _handleDioResponse(response);
-    } catch (e) {
-      return ApiResponse(
-        success: false,
-        error: 'Ошибка оформления подписки: $e',
-      );
+    } on DioException {
+      return ApiResponse(success: false);
     }
   }
 
-  /// Отключить автопродление подписки XB (POST /api/xb/subscription/stop/)
-  Future<ApiResponse> stopXbSubscription() async {
-    try {
-      final options = await _getAuthOptions();
-      final uri = Uri.parse(_baseUrl);
-      final origin =
-          '${uri.scheme}://${uri.host}${uri.hasPort ? ':${uri.port}' : ''}';
-      final response = await _dio.post(
-        '$origin/api/xb/subscription/stop/',
-        data: {},
-        options: options,
-      );
-      return _handleDioResponse(response);
-    } catch (e) {
-      return ApiResponse(
-        success: false,
-        error: 'Ошибка отключения автопродления: $e',
-      );
-    }
-  }
 }
 
 class RefreshedCredentials {

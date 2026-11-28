@@ -2,9 +2,9 @@
 class FeatureFlags {
   FeatureFlags._();
 
-  /// Enable once the subscription and billing flow is ready for release.
+  /// Allows builds to disable the XB entry point.
   static const bool xbSubscriptionEnabled = bool.fromEnvironment(
     'XB_SUBSCRIPTION_ENABLED',
-    defaultValue: false,
+    defaultValue: true,
   );
 }

@@ -150,3 +150,35 @@ String? audioTrackCoverUri(Map<String, dynamic> payload) {
   if (cover.isNotEmpty) return cover;
   return null;
 }
+
+bool isAudioAttachment(Map<String, dynamic> payload) {
+  final type = payload['type']?.toString().toLowerCase() ?? '';
+  if (type == 'audio') return true;
+  final fileName =
+      (payload['file_name'] ??
+              payload['attached_file_name'] ??
+              payload['name'] ??
+              '')
+          .toString()
+          .toLowerCase();
+  final mimeType = (payload['mime_type'] ?? payload['attached_file_type'] ?? '')
+      .toString()
+      .toLowerCase();
+  const audioExtensions = [
+    '.mp3',
+    '.wav',
+    '.ogg',
+    '.m4a',
+    '.flac',
+    '.aac',
+    '.opus',
+    '.wma',
+  ];
+  if (audioExtensions.any((ext) => fileName.endsWith(ext))) return true;
+  if (mimeType.contains('audio/') ||
+      mimeType.contains('audio') ||
+      mimeType.contains('mp3') ||
+      mimeType.contains('mpeg'))
+    return true;
+  return false;
+}

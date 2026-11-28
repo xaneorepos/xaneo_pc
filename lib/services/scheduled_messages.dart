@@ -10,7 +10,7 @@ typedef ScheduleRequest =
       dynamic data,
       Map<String, dynamic>? query,
     );
-typedef ScheduleSeal = Future<Map<String, dynamic>> Function(String text);
+typedef ScheduleSeal = Future<Map<String, dynamic>> Function(String text, DateTime sendAt);
 typedef ScheduleDecrypt = Future<String> Function(Map<String, dynamic> payload);
 
 String scheduleRequestId() {
@@ -269,11 +269,12 @@ class ScheduledMessagesApi {
 class ScheduledSubmission {
   final ScheduledMessagesApi api;
   final Future<Map<String, dynamic>> Function() prepare;
+  final Future<void> Function(Map<String, dynamic> data, DateTime sendAt)? authorize;
   final String requestId = scheduleRequestId();
   Map<String, dynamic>? _payload;
   String? _sendAt;
   bool get timeLocked => _sendAt != null;
-  ScheduledSubmission({required this.api, required this.prepare});
+  ScheduledSubmission({required this.api, required this.prepare, this.authorize});
   Future<ScheduledJob> send(DateTime date) async {
     if (_sendAt == null &&
         (!date.isAfter(DateTime.now()) ||
@@ -282,6 +283,7 @@ class ScheduledSubmission {
     }
     if (_payload == null) {
       final prepared = await prepare();
+      await authorize?.call(prepared, date);
       const fields = {
         'chat_id',
         'encrypted_text',

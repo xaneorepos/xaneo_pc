@@ -6,6 +6,8 @@ import 'package:livekit_client/livekit_client.dart';
 
 import 'base_call_screen.dart';
 import '../../services/webrtc/call_manager.dart';
+import '../../services/api_service.dart';
+import '../../widgets/xb_display_name.dart';
 import 'package:xaneo/l10n/app_localizations.dart';
 
 /// Экран активного ГРУППОВОГО звонка в стиле веб-версии
@@ -140,6 +142,7 @@ class _GroupActiveCallScreenState extends BaseCallScreenState<GroupActiveCallScr
     if (participantsMap.isNotEmpty) {
       participantsMap.forEach((uid, pData) {
         participantTiles.add(_buildParticipantCard(
+          userId: uid.toString(),
           name: pData['name']?.toString() ?? '${AppLocalizations.of(context)?.uchastnik_cffb ?? 'Participant'} $uid',
           isLocal: false,
           isVideoOn: callManager.remoteVideoTrack != null,
@@ -221,6 +224,7 @@ class _GroupActiveCallScreenState extends BaseCallScreenState<GroupActiveCallScr
   /// Карточка одного участника группового звонка
   Widget _buildParticipantCard({
     required String name,
+    String? userId,
     required bool isLocal,
     required bool isVideoOn,
     required VideoTrack? videoTrack,
@@ -285,13 +289,17 @@ class _GroupActiveCallScreenState extends BaseCallScreenState<GroupActiveCallScr
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text(
+                      ConstrainedBox(constraints: const BoxConstraints(maxWidth: 120), child: XbCallDisplayName(
                         name,
+                        dio: ApiService().dio,
+                        userId: userId,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
                           color: Colors.white,
                           fontSize: 12,
                           fontWeight: FontWeight.bold,
-                        ),
+                        )),
                       ),
                       if (isLocal && name != (AppLocalizations.of(context)?.vy_0101 ?? 'Fallback')) ...[
                         const SizedBox(width: 4),

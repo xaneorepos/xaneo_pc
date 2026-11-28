@@ -260,12 +260,13 @@ class XnxTheme {
     return source;
   }
 
-  Color? color(String key, bool dark) {
-    final raw = section('colors', dark)[key];
-    if (raw is! String) return null;
+  Color? color(String key, bool dark, {bool cssHexAlpha = false}) {
+    final value = section('colors', dark)[key];
+    if (value is! String) return null;
+    final raw = value.trim().toLowerCase();
     if (raw == 'transparent') return Colors.transparent;
     final rgb = RegExp(
-      r'^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*(0(?:\.\d+)?|1(?:\.0+)?))?\s*\)$',
+      r'^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*(0?(?:\.\d+)|0|1(?:\.0+)?))?\s*\)$',
     ).firstMatch(raw);
     if (rgb != null) {
       final channels = [1, 2, 3].map((i) => int.parse(rgb.group(i)!)).toList();
@@ -275,13 +276,27 @@ class XnxTheme {
           : (double.parse(rgb.group(4)!) * 255).round();
       return Color.fromARGB(alpha, channels[0], channels[1], channels[2]);
     }
-    final hex = RegExp(r'^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$');
-    if (!hex.hasMatch(raw)) return null;
+    if (!RegExp(r'^#[0-9a-fA-F]+$').hasMatch(raw)) return null;
     var digits = raw.substring(1);
-    if (digits.length == 3) {
-      digits = digits.split('').map((c) => '$c$c').join();
+    switch (digits.length) {
+      case 3:
+        digits = digits.split('').map((c) => '$c$c').join();
+        break;
+      case 4 when cssHexAlpha:
+        digits = digits.split('').map((c) => '$c$c').join();
+        break;
+      case 6:
+      case 8:
+        break;
+      default:
+        return null;
     }
-    if (digits.length == 6) digits = 'FF$digits';
+    if (digits.length == 6) {
+      digits = 'FF$digits';
+    } else if (cssHexAlpha) {
+      // CSS uses #RRGGBBAA, whereas Flutter Color expects AARRGGBB.
+      digits = '${digits.substring(6)}${digits.substring(0, 6)}';
+    }
     return Color(int.parse(digits, radix: 16));
   }
 

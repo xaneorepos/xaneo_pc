@@ -14,6 +14,7 @@ class AccountInfo {
   final String? avatarUrl;
   final String? avatarGradient;
   final String? firstName;
+  final List<String> nameEmojis;
   final DateTime lastUsedAt;
 
   const AccountInfo({
@@ -23,6 +24,7 @@ class AccountInfo {
     this.avatarUrl,
     this.avatarGradient,
     this.firstName,
+    this.nameEmojis = const [],
     required this.lastUsedAt,
   });
 
@@ -33,6 +35,7 @@ class AccountInfo {
     'avatarUrl': avatarUrl,
     'avatarGradient': avatarGradient,
     'firstName': firstName,
+    'nameEmojis': nameEmojis,
     'lastUsedAt': lastUsedAt.toUtc().toIso8601String(),
   };
 
@@ -46,6 +49,9 @@ class AccountInfo {
       avatarUrl: json['avatarUrl']?.toString(),
       avatarGradient: json['avatarGradient']?.toString(),
       firstName: json['firstName']?.toString(),
+      nameEmojis: json['nameEmojis'] is List
+          ? (json['nameEmojis'] as List).whereType<String>().take(1).toList()
+          : const [],
       lastUsedAt:
           DateTime.tryParse(json['lastUsedAt']?.toString() ?? '') ??
           DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
@@ -180,7 +186,10 @@ class AccountService {
     );
   }
 
-  Future<bool> saveCurrentAccount(Map<String, dynamic> profile) async {
+  Future<bool> saveCurrentAccount(
+    Map<String, dynamic> profile, {
+    String? deviceGrant,
+  }) async {
     await _ensureMigrated();
     final activeSecrets = await _secureStorage.readActiveSession();
     if (activeSecrets == null || !activeSecrets.isComplete) {
@@ -202,25 +211,116 @@ class AccountService {
     final exists = accounts.any((item) => item.userId == userId);
     if (!exists && accounts.length >= maxAccounts) return false;
 
+    final avatarUrl = profile['avatar_url']?.toString().trim();
     final account = AccountInfo(
       userId: userId,
       username: username,
       email: profile['email']?.toString(),
-      avatarUrl:
-          profile['avatar']?.toString() ?? profile['avatar_url']?.toString(),
+      avatarUrl: avatarUrl?.isNotEmpty == true
+          ? avatarUrl
+          : profile['avatar']?.toString(),
       avatarGradient: profile['avatar_gradient']?.toString(),
       firstName:
           profile['first_name']?.toString() ?? profile['realname']?.toString(),
+      nameEmojis: profile['name_emojis'] is List
+          ? (profile['name_emojis'] as List).whereType<String>().take(1).toList()
+          : const [],
       lastUsedAt: DateTime.now().toUtc(),
     );
 
     accounts.removeWhere((item) => item.userId == userId);
     accounts.insert(0, account);
-    await _secureStorage.writeAccountSession(userId, activeSecrets);
+    final previous = await _secureStorage.readAccountSession(userId);
+    await _secureStorage.writeAccountSession(
+      userId,
+      activeSecrets.copyWith(
+        deviceGrant: deviceGrant ?? previous?.deviceGrant ?? '',
+      ),
+    );
     await _saveAccounts(accounts.take(maxAccounts).toList());
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt(_activeUserIdKey, userId);
     return true;
+  }
+
+  Future<List<AccountInfo>> getSavedLoginAccounts() async {
+    final available = <AccountInfo>[];
+    for (final account in await getAccounts()) {
+      final secrets = await _secureStorage.readAccountSession(account.userId);
+      if (secrets != null &&
+          secrets.x25519Private.isNotEmpty &&
+          secrets.deviceGrant?.isNotEmpty == true) {
+        available.add(account);
+      }
+    }
+    return available;
+  }
+
+  Future<ApiResponse> quickLogin(
+    AccountInfo account, {
+    String? challengeId,
+    String? code,
+  }) async {
+    final saved = await _secureStorage.readAccountSession(account.userId);
+    final grant = saved?.deviceGrant;
+    if (saved == null ||
+        saved.x25519Private.isEmpty ||
+        grant == null ||
+        grant.isEmpty) {
+      return ApiResponse(success: false);
+    }
+
+    final response = await ApiService().quickLogin(
+      grant,
+      challengeId: challengeId,
+      code: code,
+    );
+    final data = response.data;
+    if (data?['requires_2fa'] == true || !response.success) return response;
+    final profile = data?['user_info'];
+    final access = data?['access'];
+    final refresh = data?['refresh'];
+    final replacement = data?['device_grant'];
+    if (data?['success'] != true ||
+        profile is! Map ||
+        profile['id']?.toString() != '${account.userId}' ||
+        access is! String ||
+        access.isEmpty ||
+        refresh is! String ||
+        refresh.isEmpty ||
+        replacement is! String ||
+        replacement.isEmpty) {
+      return ApiResponse(success: false);
+    }
+    final prepared = saved.copyWith(
+      accessToken: access,
+      refreshToken: refresh,
+      deviceGrant: replacement,
+    );
+    await _activateAccount(account.userId, prepared);
+    return response;
+  }
+
+  Future<void> expireActiveSession() async {
+    await _ensureMigrated();
+    await ApiService().clearExpiredSession();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_activeUserIdKey);
+  }
+
+  Future<void> _activateAccount(int userId, SessionSecrets secrets) async {
+    await ApiService().beginSessionCommit();
+    try {
+      await _secureStorage.writeAccountSession(userId, secrets);
+      await _secureStorage.writeActiveSession(secrets);
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt(_activeUserIdKey, userId);
+      await CryptoService().clearKeys(keepStoredKeys: true);
+      await CryptoService().loadKeysFromLocalStorage();
+      await ApiService().clearCookies();
+    } finally {
+      ApiService().endSessionCommit();
+    }
   }
 
   /// Validates the target credentials before publishing them as active.
@@ -254,33 +354,25 @@ class AccountService {
       return false;
     }
 
-    await ApiService().beginSessionCommit();
-    try {
-      await _secureStorage.writeAccountSession(userId, prepared);
-      await _secureStorage.writeActiveSession(prepared);
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setInt(_activeUserIdKey, userId);
-      await CryptoService().loadKeysFromLocalStorage();
-      await ApiService().clearCookies();
-
-      accounts.removeWhere((item) => item.userId == userId);
-      accounts.insert(
-        0,
-        AccountInfo(
-          userId: target.userId,
-          username: target.username,
-          email: target.email,
-          avatarUrl: target.avatarUrl,
-          avatarGradient: target.avatarGradient,
-          firstName: target.firstName,
-          lastUsedAt: DateTime.now().toUtc(),
-        ),
-      );
-      await _saveAccounts(accounts);
-      return true;
-    } finally {
-      ApiService().endSessionCommit();
-    }
+    await _activateAccount(userId, prepared);
+    accounts.removeWhere((item) => item.userId == userId);
+    accounts.insert(
+      0,
+      AccountInfo(
+        userId: target.userId,
+        username: target.username,
+        email: target.email,
+        avatarUrl: target.avatarUrl,
+        avatarGradient: target.avatarGradient,
+        firstName: target.firstName,
+        nameEmojis: profile.data?['name_emojis'] is List
+            ? (profile.data!['name_emojis'] as List).whereType<String>().take(1).toList()
+            : target.nameEmojis,
+        lastUsedAt: DateTime.now().toUtc(),
+      ),
+    );
+    await _saveAccounts(accounts);
+    return true;
   }
 
   Future<void> restoreAccount(int? userId) async {
@@ -301,6 +393,11 @@ class AccountService {
   Future<void> removeAccount(int userId, {bool revoke = true}) async {
     await _ensureMigrated();
     final secrets = await _secureStorage.readAccountSession(userId);
+    final grant = secrets?.deviceGrant;
+    if (grant != null && grant.isNotEmpty) {
+      final revoked = await ApiService().revokeDeviceGrant(grant);
+      if (!revoked && revoke) throw StateError('DEVICE_GRANT_REVOKE_FAILED');
+    }
     if (revoke && secrets != null && secrets.refreshToken.isNotEmpty) {
       final revoked = await ApiService().revokeRefreshToken(
         secrets.refreshToken,

@@ -7,6 +7,7 @@ import 'package:flutter/rendering.dart';
 import 'dart:math' as math;
 import '../services/runtime_translations.dart';
 import 'base_custom_modal.dart';
+import 'custom_toast.dart';
 
 /// Локализация для модального окна обрезки аватарок в монохромном десктопном стиле
 class _CropperL10n {
@@ -724,11 +725,10 @@ class _AvatarCropperState extends BaseCustomModalState<AvatarCropper> {
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('${_CropperL10n.get(context, 'saveError')}: $e'),
-            backgroundColor: Colors.red,
-          ),
+        CustomToast.show(
+          context,
+          '${_CropperL10n.get(context, 'saveError')}: $e',
+          type: ToastType.error,
         );
         setState(() {
           _isSaving = false;

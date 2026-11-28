@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import '../services/api_service.dart';
 import '../services/runtime_translations.dart';
+import 'xb_display_name.dart';
 import 'base_custom_modal.dart';
 
 /// Модальное окно глобального поиска для Xaneo PC.
@@ -472,8 +473,10 @@ class _GlobalSearchModalState extends BaseCustomModalState<GlobalSearchModal> {
                       Row(
                         children: [
                           Flexible(
-                            child: Text(
+                            child: XbDisplayName(
                               name,
+                              dio: widget.apiService.dio,
+                              person: type == 'user' ? item : null,
                               style: TextStyle(
                                 color: isDark ? Colors.white : Colors.black87,
                                 fontSize: 13 * scale,

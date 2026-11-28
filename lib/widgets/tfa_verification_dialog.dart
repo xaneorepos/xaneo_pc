@@ -5,6 +5,7 @@ import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import '../l10n/app_localizations.dart';
 import '../services/api_service.dart';
 import 'base_custom_modal.dart';
+import 'custom_toast.dart';
 
 class TfaVerificationDialog extends BaseCustomModal {
   const TfaVerificationDialog({
@@ -123,9 +124,12 @@ class _TfaVerificationDialogState
     if (_error == null) {
       _codeController.clear();
       _focusNode.requestFocus();
-      ScaffoldMessenger.of(
+      CustomToast.show(
         context,
-      ).showSnackBar(SnackBar(content: Text(l10n.codeSent)));
+        l10n.codeSent,
+        type: ToastType.success,
+        useXnx: false,
+      );
     }
   }
 

@@ -1,3 +1,10 @@
+import '../config/feature_flags.dart';
+import '../widgets/public_avatar_image.dart';
+import '../widgets/xb_markdown_text.dart';
+import '../widgets/xb_markdown_composer.dart';
+import '../widgets/xb_reaction_picker.dart';
+import '../widgets/xb_personalization.dart';
+import '../widgets/xb_todos.dart';
 import 'dart:ui';
 import 'dart:io';
 import 'dart:async';
@@ -9,6 +16,7 @@ import 'package:dio/io.dart';
 import 'package:record/record.dart';
 import 'package:camera/camera.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:flutter/foundation.dart' show SynchronousFuture, compute;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/gestures.dart';
@@ -23,7 +31,8 @@ import '../providers/theme_provider.dart';
 import '../providers/scale_provider.dart';
 import '../providers/playback_provider.dart';
 import '../utils/audio_metadata.dart';
-import '../utils/message_links.dart';
+import '../utils/message_links.dart' show matchingMessageLinkPreview;
+import '../utils/profile_media_index.dart';
 import '../services/scheduled_messages.dart';
 import '../widgets/scheduled_messages_dialog.dart';
 import '../widgets/linked_message_text.dart';
@@ -45,6 +54,8 @@ import '../widgets/music_playlist_modal.dart';
 import '../services/api_service.dart';
 import '../services/crypto_service.dart';
 import '../services/account_service.dart';
+import '../widgets/account_avatar.dart';
+import '../widgets/account_switcher_modal.dart';
 import '../services/websocket_service.dart';
 import '../services/grpc_service.dart';
 import '../services/logger_service.dart';
@@ -74,6 +85,8 @@ import '../widgets/blur_hash_placeholder.dart';
 import '../widgets/channel_comment_footer.dart';
 import '../providers/appearance_provider.dart';
 import '../models/message_color_presets.dart';
+import '../utils/xb_media_cache.dart';
+import '../widgets/xb_display_name.dart';
 
 class MessengerScreen extends StatefulWidget {
   const MessengerScreen({super.key});
@@ -101,6 +114,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
   final GlobalKey<SettingsButtonState> _settingsKey =
       GlobalKey<SettingsButtonState>();
   final GlobalKey _attachmentKey = GlobalKey();
+  final GlobalKey _composerBarKey = GlobalKey();
   final GlobalKey _emojiButtonKey = GlobalKey();
   final GlobalKey _botCommandsKey = GlobalKey();
   final List<Map<String, dynamic>> _attachedFiles = [];
@@ -136,6 +150,13 @@ class _MessengerScreenState extends State<MessengerScreen> {
 
   // Current user info
   Map<String, dynamic>? _myProfile;
+  final _xbAppearanceCache = XbPeerAppearanceCache();
+  (String, XbChatStyle?)? _xbCustomChat;
+  XbChatStyle? get _xbChatStyle {
+    final id = _selectedChat?['chat_type'] == 'personal'
+        ? xbPeerId(_selectedChat?['other_user']) : null;
+    return _xbCustomChat?.$1 == id ? _xbCustomChat?.$2 : null;
+  }
   int? _myId;
   String? _myUsername;
   String? _apiAccessToken;
@@ -143,6 +164,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
 
   // Предзагруженные профили собеседников (userId -> данные с применённой приватностью)
   final Map<int, Map<String, dynamic>> _userProfileCache = {};
+  final _userProfileRequests = <int, Object>{};
 
   // Кеш профилей авторов сообщений в группах (username/id -> {first_name, avatar, avatar_gradient})
   final Map<String, Map<String, dynamic>> _msgAuthorProfiles = {};
@@ -238,7 +260,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
   void initState() {
     super.initState();
     NotificationService().onMessagePush = () => _loadChats(silent: true);
-    _apiService.onSessionExpired = _logout;
+    _apiService.onSessionExpired = () => _logout(expired: true);
     _messageController.addListener(_onMessageTextChanged);
     _scrollController.addListener(_onScroll);
     _startTypingExpiryTimer();
@@ -1435,7 +1457,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
 
         await NotificationService().showMessageNotification(
           chatId: chatId,
-          title: senderName,
+          title: xbPlainDisplayName(senderName.toString(), otherUser),
           body: body,
           avatar: avatar,
           gradient: gradient,
@@ -1590,6 +1612,13 @@ class _MessengerScreenState extends State<MessengerScreen> {
     String activeChatId,
   ) async {
     final type = data['type'] as String?;
+
+    if (type == 'error' &&
+        const {'reaction_limit', 'xb_required', 'invalid_reaction', 'reaction_not_allowed'}.contains(data['code']) &&
+        data['message'] is String && mounted) {
+      CustomToast.show(context, data['message'] as String, type: ToastType.error);
+      return;
+    }
 
     if (type == 'slow_mode_activated') {
       if (_areSameChat(_selectedChat?['chat_id']?.toString(), activeChatId)) {
@@ -1891,7 +1920,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
 
             NotificationService().showMessageNotification(
               chatId: msgChatId,
-              title: senderName,
+              title: xbPlainDisplayName(senderName.toString(), xbMessagePerson(data) ?? otherUser),
               body: body,
               avatar: avatar,
               gradient: gradient,
@@ -1904,7 +1933,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
       final itemIndex = data['item_index'];
       final isCompleted = data['is_completed'] as bool?;
       if (todoMsgId != null && itemIndex != null && isCompleted != null) {
-        _updateTodoLocalCompletion(todoMsgId, itemIndex, isCompleted);
+        _updateTodoLocalCompletion(todoMsgId, itemIndex, isCompleted, assignees: data['todo_assignees']);
       }
     } else if (type == 'poll_vote_update' || type == 'poll_vote') {
       final pollMsgId = data['poll_message_id']?.toString();
@@ -1945,8 +1974,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
               final rUserId = rUserIdRaw is int
                   ? rUserIdRaw
                   : int.tryParse(rUserIdRaw?.toString() ?? '');
-              return rUserId == userId &&
-                  (action == 'remove' ? r['emoji'] == emoji : true);
+              return rUserId == userId && r['emoji'] == emoji;
             });
 
             if (action == 'add') {
@@ -2956,6 +2984,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
         msg['author_avatar_gradient']?.toString() ??
         msg['avatar_gradient']?.toString();
 
+    final person = xbMessagePerson(msg);
     final existing = _msgAuthorProfiles[key];
     firstName ??= existing?['first_name']?.toString();
 
@@ -2983,13 +3012,21 @@ class _MessengerScreenState extends State<MessengerScreen> {
       }
     }
 
-    if (firstName != null || avatar != null || gradient != null) {
+    if (firstName != null || avatar != null || gradient != null || person?['name_emojis'] != null) {
       final prof = {
         'first_name': (firstName != null && firstName.isNotEmpty)
             ? firstName
             : key,
         'avatar': avatar,
         'avatar_gradient': gradient ?? '',
+        if (existing != null) ...{
+          'id': existing['id'],
+          'name_emojis': existing['name_emojis'],
+          'is_deleted': existing['is_deleted'],
+        },
+        if (person?['id'] != null) 'id': person!['id'],
+        if (person?['name_emojis'] != null) 'name_emojis': person!['name_emojis'],
+        if (person?['is_deleted'] != null) 'is_deleted': person!['is_deleted'],
       };
       _msgAuthorProfiles[key] = prof;
       if (authorUsername != null && authorUsername.isNotEmpty) {
@@ -3976,6 +4013,12 @@ class _MessengerScreenState extends State<MessengerScreen> {
       context: context,
       position: position,
       items: [
+        if (FeatureFlags.xbSubscriptionEnabled)
+          CustomContextMenuItem(
+            icon: const Icon(Icons.code_rounded),
+            label: 'Markdown · XB',
+            onTap: _openXbMarkdownComposer,
+          ),
         if (_showSendButton)
           CustomContextMenuItem(
             icon: const Icon(Icons.schedule_rounded),
@@ -4002,7 +4045,12 @@ class _MessengerScreenState extends State<MessengerScreen> {
       context,
       api: _scheduledApi(),
       chatId: chatId,
-      seal: (text) => _sealScheduled(text, chatId, peer),
+      seal: (text, sendAt) async {
+        final dio = _apiService.dio;
+        final payload = await _sealScheduled(text, chatId, peer);
+        await authorizeXbEmojis(dio, text: text, cipher: payload['encrypted_text'] as String, chatId: chatId, sendAt: sendAt);
+        return payload;
+      },
       decrypt: (payload) => _decryptScheduled(payload, chatId, peer),
       foreground:
           context.xnxColor('text') ?? (dark ? Colors.white : Colors.black87),
@@ -4039,6 +4087,8 @@ class _MessengerScreenState extends State<MessengerScreen> {
       final api = _scheduledApi();
       final submission = ScheduledSubmission(
         api: api,
+        authorize: (payload, date) => authorizeXbEmojis(_apiService.dio,
+          text: text, cipher: payload['encrypted_text'] as String, chatId: chatId, sendAt: date),
         prepare: () async => {
           ...await _sealScheduled(text, chatId, peer),
           'chat_id': chatId,
@@ -4222,6 +4272,21 @@ class _MessengerScreenState extends State<MessengerScreen> {
       return;
     }
 
+    try {
+      await authorizeXbEmojis(_apiService.dio, text: text, cipher: encryptedText, chatId: chatId);
+    } catch (_) {
+      if (mounted) {
+        final currentChat = (_selectedChat?['chat_id'] ?? _selectedChat?['id'])?.toString();
+        if (currentChat == chatId && _messageController.text.isEmpty) {
+          _messageController.text = text;
+        }
+        CustomToast.show(context, 'Кастомные эмодзи не отправлены. Проверь подписку XB.',
+          type: ToastType.error);
+      }
+      return;
+    }
+    if (!mounted) return;
+
     final linkPreview = await linkPreviewFuture;
     _sentPlaintexts[encryptedText] = plaintextToEncrypt;
 
@@ -4387,6 +4452,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
       final key = await _getGroupChatKey(chatId);
       if (key == null) throw StateError('No group key');
       final cipher = await _cryptoService.encryptGroupMessage(text, key);
+      await authorizeXbEmojis(_apiService.dio, text: text, cipher: cipher, chatId: chatId);
       final descriptors = files
           .map(
             (file) => <String, dynamic>{
@@ -4519,9 +4585,14 @@ class _MessengerScreenState extends State<MessengerScreen> {
     return matchingMessageLinkPreview(raw, _decryptedMessages[message['id']]?.toString() ?? '');
   }
 
-  Widget _buildFormattedText(String text, TextStyle baseStyle) {
+  Widget _buildFormattedText(String text, TextStyle baseStyle, {bool markdown = false, String? messageId}) {
+    final id = (int.tryParse(messageId ?? '') ?? 0) > 0 ? messageId : null;
+    if (markdown) {
+      return XbMarkdownText(text: text, style: baseStyle, dio: _apiService.dio, messageId: id);
+    }
     return LinkedMessageText(content: text, baseStyle: baseStyle,
-      selectable: true, format: _parseFormattedSpans);
+      selectable: true,
+      format: (value, style) => xbMessageSpans(value, style, _apiService.dio, id, _parseFormattedSpans));
   }
 
   List<InlineSpan> _parseFormattedSpans(String text, TextStyle baseStyle) {
@@ -4802,9 +4873,31 @@ class _MessengerScreenState extends State<MessengerScreen> {
         : int.tryParse(rawId?.toString() ?? '');
     if (userId == null) return;
 
+    final dio = _apiService.dio;
+    final epoch = xbMediaSessionEpoch(dio);
+    final origin = dio.options.baseUrl;
+    final request = Object();
+    _userProfileRequests[userId] = request;
+    final watch = Stopwatch()..start();
     final res = await _apiService.getUserById(userId);
-    if (res.success && res.data != null) {
-      _userProfileCache[userId] = {...otherUser, ...res.data!};
+    if (!mounted || !identical(_userProfileRequests[userId], request)) return;
+    _userProfileRequests.remove(userId);
+    if (epoch != xbMediaSessionEpoch(dio) || origin != dio.options.baseUrl) {
+      return;
+    }
+    xbMediaLog('selected-peer-name',
+      'success=' + res.success.toString() +
+      ' elapsedMs=' + watch.elapsedMilliseconds.toString() +
+      ' hasNameEmoji=' + xbNameEmojiValues(res.data?['name_emojis']).isNotEmpty.toString(),
+      warning: !res.success,
+    );
+    if (!res.success || res.data == null) return;
+    final profile = {...otherUser, ...res.data!};
+    final activePeer = xbPeerId(_selectedChat?['other_user']);
+    if (activePeer == '$userId') {
+      setState(() => _userProfileCache[userId] = profile);
+    } else {
+      _userProfileCache[userId] = profile;
     }
   }
 
@@ -4886,6 +4979,8 @@ class _MessengerScreenState extends State<MessengerScreen> {
         'id': targetId,
         'username': targetUsername,
         'first_name': displayName,
+        if (user['name_emojis'] is List) 'name_emojis': user['name_emojis'],
+        if (user['is_deleted'] == true) 'is_deleted': true,
         'avatar_url': user['avatar_url'] ?? user['avatar'],
         'avatar_gradient': user['avatar_gradient'] ?? '',
         'is_bot': user['is_bot'] == true || user['bot'] == true,
@@ -5565,7 +5660,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
     }
   }
 
-  Future<void> _logout() async {
+  Future<void> _logout({bool expired = false}) async {
     if (_logoutInProgress) return;
     _logoutInProgress = true;
     try {
@@ -5573,6 +5668,14 @@ class _MessengerScreenState extends State<MessengerScreen> {
       _sessionEventsReconnectTimer?.cancel();
       _sessionEventsReconnectTimer = null;
       await _sessionEventsService?.disconnect();
+
+      if (expired) {
+        await AccountService().expireActiveSession();
+        await _cryptoService.clearKeys();
+        _myId = null;
+        if (mounted) Navigator.of(context).pushReplacementNamed('/login');
+        return;
+      }
 
       final accountToRemove = await AccountService().getActiveUserId() ?? _myId;
 
@@ -5696,6 +5799,8 @@ class _MessengerScreenState extends State<MessengerScreen> {
       {'title': l10n?.links ?? 'Ссылки', 'icon': Icons.link_rounded},
     ];
 
+    final mediaFuture = _loadProfileMedia();
+    int selectedMediaTab = 0;
     showGeneralDialog(
       context: context,
       barrierLabel: 'UserProfile',
@@ -5717,196 +5822,223 @@ class _MessengerScreenState extends State<MessengerScreen> {
         );
       },
       pageBuilder: (context, anim1, anim2) {
-        final screenSize = MediaQuery.of(context).size;
-        final bgColor =
-            context.xnxColor("surface") ??
-            (isDark ? const Color(0xFF0C0C0C) : Colors.white);
-        final borderColor =
-            context.xnxColor("border") ??
-            (isDark ? const Color(0xFF1E1E1E) : const Color(0xFFEBEBEB));
+        Widget buildProfile(BuildContext context, XbProfilePalette? palette, Widget cover) {
+          final screenSize = MediaQuery.of(context).size;
+          final bgColor =
+              palette?.background ?? context.xnxColor("surface") ??
+              (isDark ? const Color(0xFF0C0C0C) : Colors.white);
+          final borderColor =
+              palette?.border ?? context.xnxColor("border") ??
+              (isDark ? const Color(0xFF1E1E1E) : const Color(0xFFEBEBEB));
 
-        return Material(
-          type: MaterialType.transparency,
-          child: Center(
-            child: Container(
-              width: 360 * scale,
-              constraints: BoxConstraints(maxHeight: screenSize.height * 0.85),
-              margin: EdgeInsets.all(20 * scale),
-              decoration: BoxDecoration(
-                color: bgColor,
-                borderRadius: BorderRadius.circular(12 * scale),
-                border: Border.all(color: borderColor, width: 1),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withOpacity(isDark ? 0.6 : 0.06),
-                    blurRadius: 24 * scale,
-                    offset: Offset(0, 8 * scale),
-                  ),
-                ],
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // Header
-                  Padding(
-                    padding: EdgeInsets.fromLTRB(
-                      20 * scale,
-                      20 * scale,
-                      20 * scale,
-                      4 * scale,
+          return Material(
+            type: MaterialType.transparency,
+            child: Center(
+              child: Container(
+                width: 360 * scale,
+                constraints: BoxConstraints(maxHeight: screenSize.height * 0.85),
+                margin: EdgeInsets.all(20 * scale),
+                decoration: BoxDecoration(
+                  color: bgColor,
+                  borderRadius: BorderRadius.circular(12 * scale),
+                  border: Border.all(color: borderColor, width: 1),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withOpacity(isDark ? 0.6 : 0.06),
+                      blurRadius: 24 * scale,
+                      offset: Offset(0, 8 * scale),
                     ),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Text(
-                          l10n?.profile ?? 'Профиль',
-                          style: TextStyle(
-                            fontSize: 10 * scale,
-                            fontWeight: FontWeight.w600,
-                            letterSpacing: 1.5 * scale,
-                            color:
-                                context.xnxColor("text-muted") ??
-                                (isDark ? Colors.white38 : Colors.black38),
-                            fontFamily: null,
-                          ),
-                        ),
-                        GestureDetector(
-                          onTap: () => Navigator.of(context).pop(),
-                          child: MouseRegion(
-                            cursor: SystemMouseCursors.click,
-                            child: Icon(
-                              Icons.close_rounded,
-                              size: 16 * scale,
-                              color:
-                                  context.xnxColor("text-muted") ??
-                                  (isDark ? Colors.white38 : Colors.black38),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  // Body
-                  Flexible(
-                    child: SingleChildScrollView(
+                  ],
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    // Header
+                    Padding(
                       padding: EdgeInsets.fromLTRB(
                         20 * scale,
-                        8 * scale,
                         20 * scale,
                         20 * scale,
+                        4 * scale,
                       ),
-                      child: Builder(
-                        builder: (context) {
-                          // Профиль предзагружен при открытии чата → берём из кэша,
-                          // иначе фолбэк на то, что уже есть в чате.
-                          final Map<String, dynamic> data = {
-                            ...otherUser,
-                            if (userId != null &&
-                                _userProfileCache.containsKey(userId))
-                              ..._userProfileCache[userId]!,
-                          };
-
-                          final name =
-                              (data['first_name']
-                                      ?.toString()
-                                      .trim()
-                                      .isNotEmpty ??
-                                  false)
-                              ? data['first_name'].toString()
-                              : ((data['username']
-                                            ?.toString()
-                                            .trim()
-                                            .isNotEmpty ??
-                                        false)
-                                    ? data['username'].toString()
-                                    : fallbackName);
-                          final username = data['username']?.toString() ?? '';
-                          final avatarUrl =
-                              (data['avatar_url'] ?? data['avatar'])
-                                  ?.toString();
-                          final gradient = data['avatar_gradient']?.toString();
-                          final bio = data['bio']?.toString() ?? '';
-                          final birthday = _formatBirthday(
-                            data['birth_date']?.toString(),
-                          );
-                          final age = data['age'];
-
-                          return Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              // Avatar + name + username
-                              Center(
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    _buildAvatar(
-                                      avatarUrl,
-                                      name,
-                                      40 * scale,
-                                      scale,
-                                      isDark,
-                                      avatarGradient: gradient,
-                                    ),
-                                    SizedBox(height: 14 * scale),
-                                    Text(
-                                      name,
-                                      textAlign: TextAlign.center,
-                                      style: TextStyle(
-                                        fontSize: 19 * scale,
-                                        fontWeight: FontWeight.w700,
-                                        color: isDark
-                                            ? Colors.white
-                                            : Colors.black87,
-                                        fontFamily: null,
-                                      ),
-                                    ),
-                                    if (username.isNotEmpty) ...[
-                                      SizedBox(height: 3 * scale),
-                                      Text(
-                                        '@$username',
-                                        style: TextStyle(
-                                          fontSize: 12.5 * scale,
-                                          color: isDark
-                                              ? Colors.white38
-                                              : Colors.black45,
-                                          fontFamily: null,
-                                        ),
-                                      ),
-                                    ],
-                                  ],
-                                ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            l10n?.profile ?? 'Профиль',
+                            style: TextStyle(
+                              fontSize: 10 * scale,
+                              fontWeight: FontWeight.w600,
+                              letterSpacing: 1.5 * scale,
+                              color:
+                                  palette?.muted ?? context.xnxColor("text-muted") ??
+                                  (isDark ? Colors.white38 : Colors.black38),
+                              fontFamily: null,
+                            ),
+                          ),
+                          GestureDetector(
+                            onTap: () => Navigator.of(context).pop(),
+                            child: MouseRegion(
+                              cursor: SystemMouseCursors.click,
+                              child: Icon(
+                                Icons.close_rounded,
+                                size: 16 * scale,
+                                color:
+                                    palette?.muted ?? context.xnxColor("text-muted") ??
+                                    (isDark ? Colors.white38 : Colors.black38),
                               ),
-                              SizedBox(height: 20 * scale),
-
-                              // Details
-                              _buildProfileDetails(
-                                isDark,
-                                scale,
-                                bio: bio,
-                                username: username,
-                                birthday: birthday,
-                                age: age is int
-                                    ? age
-                                    : (age is num ? age.toInt() : null),
-                              ),
-
-                              SizedBox(height: 20 * scale),
-
-                              // Shared-media tabs (parsed from chat messages)
-                              _buildProfileSharedMediaSection(isDark, scale),
-                            ],
-                          );
-                        },
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                  ),
-                ],
+
+                    // Body
+                    Flexible(
+                      child: SingleChildScrollView(
+                        padding: EdgeInsets.fromLTRB(
+                          20 * scale,
+                          8 * scale,
+                          20 * scale,
+                          20 * scale,
+                        ),
+                        child: Builder(
+                          builder: (context) {
+                            // Профиль предзагружен при открытии чата → берём из кэша,
+                            // иначе фолбэк на то, что уже есть в чате.
+                            final Map<String, dynamic> data = {
+                              ...otherUser,
+                              if (userId != null &&
+                                  _userProfileCache.containsKey(userId))
+                                ..._userProfileCache[userId]!,
+                            };
+
+                            final name =
+                                (data['first_name']
+                                        ?.toString()
+                                        .trim()
+                                        .isNotEmpty ??
+                                    false)
+                                ? data['first_name'].toString()
+                                : ((data['username']
+                                              ?.toString()
+                                              .trim()
+                                              .isNotEmpty ??
+                                          false)
+                                      ? data['username'].toString()
+                                      : fallbackName);
+                            final username = data['username']?.toString() ?? '';
+                            final avatarUrl =
+                                (data['avatar_url'] ?? data['avatar'])
+                                    ?.toString();
+                            final gradient = data['avatar_gradient']?.toString();
+                            final bio = data['bio']?.toString() ?? '';
+                            final birthday = _formatBirthday(
+                              data['birth_date']?.toString(),
+                            );
+                            final age = data['age'];
+
+                            return Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                cover,
+                                // Avatar + name + username
+                                Center(
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      _buildAvatar(
+                                        avatarUrl,
+                                        name,
+                                        40 * scale,
+                                        scale,
+                                        isDark,
+                                        avatarGradient: gradient,
+                                      ),
+                                      SizedBox(height: 14 * scale),
+                                      Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                      Flexible(child: XbDisplayName(
+                                        name,
+                                        dio: _apiService.dio,
+                                        person: data,
+                                        lookupIfMissing: true,
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(
+                                          fontSize: 19 * scale,
+                                          fontWeight: FontWeight.w700,
+                                          color: palette?.text ??
+                                              (isDark ? Colors.white : Colors.black87),
+                                          fontFamily: null,
+                                        ),
+                                      )),
+                                        ],
+                                      ),
+                                      if (username.isNotEmpty) ...[
+                                        SizedBox(height: 3 * scale),
+                                        Text(
+                                          '@$username',
+                                          style: TextStyle(
+                                            fontSize: 12.5 * scale,
+                                            color: palette?.muted ??
+                                                (isDark ? Colors.white38 : Colors.black45),
+                                            fontFamily: null,
+                                          ),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                                SizedBox(height: 20 * scale),
+
+                                // Details
+                                _buildProfileDetails(
+                                  isDark,
+                                  scale,
+                                  bio: bio,
+                                  username: username,
+                                  birthday: birthday,
+                                  palette: palette,
+                                  age: age is int
+                                      ? age
+                                      : (age is num ? age.toInt() : null),
+                                ),
+
+                                SizedBox(height: 20 * scale),
+
+                                // Shared-media tabs (parsed from chat messages)
+                                _buildProfileSharedMediaSection(
+                                  isDark, scale,
+                                  mediaFuture,
+                                  palette: palette,
+                                  initialTab: selectedMediaTab,
+                                  onTabSelected: (index) => selectedMediaTab = index,
+                                ),
+                              ],
+                            );
+                          },
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
-          ),
+          );
+        }
+        if (userId == null) {
+          return buildProfile(context, null, const SizedBox.shrink());
+        }
+        return XbPeerDecoration(
+          dio: _apiService.dio,
+          userId: userId.toString(),
+          viewerId: _myId?.toString(),
+          cache: _xbAppearanceCache,
+          cover: true,
+          profileBuilder: buildProfile,
         );
       },
     );
@@ -5983,37 +6115,33 @@ class _MessengerScreenState extends State<MessengerScreen> {
     );
   }
 
-  Future<void> _showGroupProfileDialog(
+  void _showCommunityProfileDialog(
     BuildContext context,
-    Map<String, dynamic> chat,
-  ) async {
-    final chatId = chat['chat_id']?.toString();
-    if (chatId != null) {
-      final details = await _apiService.getCommunityDetails(
-        chatId: chatId,
-        isGroup: true,
-      );
-      if (!mounted) return;
-      if (details.success && details.data != null) {
-        chat.addAll(details.data!);
-      }
-    }
+    Map<String, dynamic> chat, {
+    required bool isGroup,
+  }) {
+    final initialChat = Map<String, dynamic>.of(chat);
+    final chatId = initialChat['chat_id']?.toString();
+    final dio = _apiService.dio;
+    final sessionEpoch = xbMediaSessionEpoch(dio);
+    final origin = dio.options.baseUrl;
+    final detailsFuture = chatId == null
+        ? null
+        : _apiService.getCommunityDetails(chatId: chatId, isGroup: isGroup);
+    final mediaFuture = _loadProfileMedia();
+    int selectedMediaTab = 0;
     final l10n = AppLocalizations.of(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final scaleProvider = Provider.of<ScaleProvider>(context, listen: false);
     final scale = scaleProvider.scale;
 
-    final name =
-        chat['chat_display_name'] ?? chat['name'] ?? (l10n?.group ?? 'Группа');
-    final membersCount = chat['members_count'] is int
-        ? chat['members_count'] as int
-        : (int.tryParse(chat['members_count']?.toString() ?? '') ?? 0);
-    final avatarUrl = (chat['avatar_url'] ?? chat['avatar'])?.toString();
-    final gradient = chat['avatar_gradient']?.toString();
+    final label = isGroup
+        ? (l10n?.group ?? 'Группа')
+        : (l10n?.channel ?? 'Канал');
 
     showGeneralDialog(
       context: context,
-      barrierLabel: 'GroupProfile',
+      barrierLabel: isGroup ? 'GroupProfile' : 'ChannelProfile',
       barrierDismissible: true,
       barrierColor: isDark
           ? Colors.black.withOpacity(0.85)
@@ -6031,353 +6159,185 @@ class _MessengerScreenState extends State<MessengerScreen> {
           ),
         );
       },
-      pageBuilder: (context, anim1, anim2) {
-        final screenSize = MediaQuery.of(context).size;
-        final bgColor =
-            context.xnxColor("surface") ??
-            (isDark ? const Color(0xFF0C0C0C) : Colors.white);
-        final borderColor =
-            context.xnxColor("border") ??
-            (isDark ? const Color(0xFF1E1E1E) : const Color(0xFFEBEBEB));
+      pageBuilder: (context, anim1, anim2) => FutureBuilder<ApiResponse>(
+        future: detailsFuture,
+        builder: (context, snapshot) {
+          final currentSession =
+              sessionEpoch == xbMediaSessionEpoch(dio) &&
+              origin == dio.options.baseUrl;
+          final response = snapshot.data;
+          final details = currentSession && response?.success == true
+              ? response?.data
+              : null;
+          final chat = {...initialChat, ...?details};
+          final name =
+              (details?['name'] ?? chat['chat_display_name'] ?? chat['name'])
+                  ?.toString() ??
+              label;
+          final count = int.tryParse(
+            chat[isGroup ? 'members_count' : 'subscribers_count'].toString(),
+          );
+          final countLabel = count == null
+              ? label
+              : isGroup
+              ? (l10n?.membersCount(count) ?? '$count участников')
+              : (l10n?.subscribersCount(count) ?? '$count подписчиков');
+          final avatarUrl = (chat['avatar_url'] ?? chat['avatar'])?.toString();
+          final gradient = chat['avatar_gradient']?.toString();
 
-        return Material(
-          type: MaterialType.transparency,
-          child: Center(
-            child: Container(
-              width: 360 * scale,
-              constraints: BoxConstraints(maxHeight: screenSize.height * 0.85),
-              margin: EdgeInsets.all(20 * scale),
-              decoration: BoxDecoration(
-                color: bgColor,
-                borderRadius: BorderRadius.circular(12 * scale),
-                border: Border.all(color: borderColor, width: 1),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withOpacity(isDark ? 0.6 : 0.06),
-                    blurRadius: 24 * scale,
-                    offset: Offset(0, 8 * scale),
-                  ),
-                ],
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Padding(
-                    padding: EdgeInsets.fromLTRB(
-                      20 * scale,
-                      20 * scale,
-                      20 * scale,
-                      4 * scale,
+          final screenSize = MediaQuery.of(context).size;
+          final bgColor =
+              context.xnxColor("surface") ??
+              (isDark ? const Color(0xFF0C0C0C) : Colors.white);
+          final borderColor =
+              context.xnxColor("border") ??
+              (isDark ? const Color(0xFF1E1E1E) : const Color(0xFFEBEBEB));
+
+          return Material(
+            type: MaterialType.transparency,
+            child: Center(
+              child: Container(
+                width: 360 * scale,
+                constraints: BoxConstraints(maxHeight: screenSize.height * 0.85),
+                margin: EdgeInsets.all(20 * scale),
+                decoration: BoxDecoration(
+                  color: bgColor,
+                  borderRadius: BorderRadius.circular(12 * scale),
+                  border: Border.all(color: borderColor, width: 1),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withOpacity(isDark ? 0.6 : 0.06),
+                      blurRadius: 24 * scale,
+                      offset: Offset(0, 8 * scale),
                     ),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Text(
-                          l10n?.group.toUpperCase() ?? 'ГРУППА',
-                          style: TextStyle(
-                            fontSize: 10 * scale,
-                            fontWeight: FontWeight.w600,
-                            letterSpacing: 1.5 * scale,
-                            color:
-                                context.xnxColor("text-muted") ??
-                                (isDark ? Colors.white38 : Colors.black38),
-                            fontFamily: null,
-                          ),
-                        ),
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (_isChannelOwnerOrAdmin(chat)) ...[
-                              _buildCommunityInfoMenu(
-                                dialogContext: context,
-                                chat: chat,
-                                isDark: isDark,
-                                scale: scale,
-                              ),
-                              SizedBox(width: 4 * scale),
-                            ],
-                            GestureDetector(
-                              onTap: () => Navigator.of(context).pop(),
-                              child: MouseRegion(
-                                cursor: SystemMouseCursors.click,
-                                child: Icon(
-                                  Icons.close_rounded,
-                                  size: 16 * scale,
-                                  color: isDark
-                                      ? Colors.white38
-                                      : Colors.black38,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                  Flexible(
-                    child: SingleChildScrollView(
+                  ],
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
                       padding: EdgeInsets.fromLTRB(
                         20 * scale,
-                        8 * scale,
                         20 * scale,
                         20 * scale,
+                        4 * scale,
                       ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          Center(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                _buildAvatar(
-                                  avatarUrl,
-                                  name,
-                                  40 * scale,
-                                  scale,
-                                  isDark,
-                                  avatarGradient: gradient,
-                                ),
-                                SizedBox(height: 14 * scale),
-                                Text(
-                                  name,
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(
-                                    fontSize: 19 * scale,
-                                    fontWeight: FontWeight.w700,
-                                    color: isDark
-                                        ? Colors.white
-                                        : Colors.black87,
-                                    fontFamily: null,
-                                  ),
-                                ),
-                                SizedBox(height: 3 * scale),
-                                Text(
-                                  l10n?.membersCount(membersCount) ??
-                                      '$membersCount участников',
-                                  style: TextStyle(
-                                    fontSize: 12.5 * scale,
-                                    color: isDark
-                                        ? Colors.white38
-                                        : Colors.black45,
-                                    fontFamily: null,
-                                  ),
-                                ),
-                              ],
+                          Text(
+                            label.toUpperCase(),
+                            style: TextStyle(
+                              fontSize: 10 * scale,
+                              fontWeight: FontWeight.w600,
+                              letterSpacing: 1.5 * scale,
+                              color:
+                                  context.xnxColor("text-muted") ??
+                                  (isDark ? Colors.white38 : Colors.black38),
+                              fontFamily: null,
                             ),
                           ),
-                          SizedBox(height: 20 * scale),
-                          _buildProfileSharedMediaSection(isDark, scale),
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (_isChannelOwnerOrAdmin(chat)) ...[
+                                _buildCommunityInfoMenu(
+                                  dialogContext: context,
+                                  chat: chat,
+                                  isDark: isDark,
+                                  scale: scale,
+                                ),
+                                SizedBox(width: 4 * scale),
+                              ],
+                              GestureDetector(
+                                onTap: () => Navigator.of(context).pop(),
+                                child: MouseRegion(
+                                  cursor: SystemMouseCursors.click,
+                                  child: Icon(
+                                    Icons.close_rounded,
+                                    size: 16 * scale,
+                                    color: isDark
+                                        ? Colors.white38
+                                        : Colors.black38,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
                         ],
                       ),
                     ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  Future<void> _showChannelProfileDialog(
-    BuildContext context,
-    Map<String, dynamic> chat,
-  ) async {
-    final chatId = chat['chat_id']?.toString();
-    if (chatId != null) {
-      final details = await _apiService.getCommunityDetails(
-        chatId: chatId,
-        isGroup: false,
-      );
-      if (!mounted) return;
-      if (details.success && details.data != null) {
-        chat.addAll(details.data!);
-      }
-    }
-    final l10n = AppLocalizations.of(context);
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final scaleProvider = Provider.of<ScaleProvider>(context, listen: false);
-    final scale = scaleProvider.scale;
-
-    final name =
-        chat['chat_display_name'] ?? chat['name'] ?? (l10n?.channel ?? 'Канал');
-    final subsCount = chat['subscribers_count'] is int
-        ? chat['subscribers_count'] as int
-        : (int.tryParse(chat['subscribers_count']?.toString() ?? '') ?? 0);
-    final avatarUrl = (chat['avatar_url'] ?? chat['avatar'])?.toString();
-    final gradient = chat['avatar_gradient']?.toString();
-
-    showGeneralDialog(
-      context: context,
-      barrierLabel: 'ChannelProfile',
-      barrierDismissible: true,
-      barrierColor: isDark
-          ? Colors.black.withOpacity(0.85)
-          : Colors.black.withOpacity(0.3),
-      transitionDuration: const Duration(milliseconds: 200),
-      transitionBuilder: (context, anim1, anim2, child) {
-        return FadeTransition(
-          opacity: anim1,
-          child: ScaleTransition(
-            scale: Tween<double>(
-              begin: 0.98,
-              end: 1.0,
-            ).animate(CurvedAnimation(parent: anim1, curve: Curves.easeOut)),
-            child: child,
-          ),
-        );
-      },
-      pageBuilder: (context, anim1, anim2) {
-        final screenSize = MediaQuery.of(context).size;
-        final bgColor =
-            context.xnxColor("surface") ??
-            (isDark ? const Color(0xFF0C0C0C) : Colors.white);
-        final borderColor =
-            context.xnxColor("border") ??
-            (isDark ? const Color(0xFF1E1E1E) : const Color(0xFFEBEBEB));
-
-        return Material(
-          type: MaterialType.transparency,
-          child: Center(
-            child: Container(
-              width: 360 * scale,
-              constraints: BoxConstraints(maxHeight: screenSize.height * 0.85),
-              margin: EdgeInsets.all(20 * scale),
-              decoration: BoxDecoration(
-                color: bgColor,
-                borderRadius: BorderRadius.circular(12 * scale),
-                border: Border.all(color: borderColor, width: 1),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withOpacity(isDark ? 0.6 : 0.06),
-                    blurRadius: 24 * scale,
-                    offset: Offset(0, 8 * scale),
-                  ),
-                ],
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Padding(
-                    padding: EdgeInsets.fromLTRB(
-                      20 * scale,
-                      20 * scale,
-                      20 * scale,
-                      4 * scale,
-                    ),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Text(
-                          l10n?.channel.toUpperCase() ?? 'КАНАЛ',
-                          style: TextStyle(
-                            fontSize: 10 * scale,
-                            fontWeight: FontWeight.w600,
-                            letterSpacing: 1.5 * scale,
-                            color:
-                                context.xnxColor("text-muted") ??
-                                (isDark ? Colors.white38 : Colors.black38),
-                            fontFamily: null,
-                          ),
+                    Flexible(
+                      child: SingleChildScrollView(
+                        padding: EdgeInsets.fromLTRB(
+                          20 * scale,
+                          8 * scale,
+                          20 * scale,
+                          20 * scale,
                         ),
-                        Row(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            if (_isChannelOwnerOrAdmin(chat)) ...[
-                              _buildCommunityInfoMenu(
-                                dialogContext: context,
-                                chat: chat,
-                                isDark: isDark,
-                                scale: scale,
+                            Center(
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  _buildAvatar(
+                                    avatarUrl,
+                                    name,
+                                    40 * scale,
+                                    scale,
+                                    isDark,
+                                    avatarGradient: gradient,
+                                  ),
+                                  SizedBox(height: 14 * scale),
+                                  Text(
+                                    name,
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                      fontSize: 19 * scale,
+                                      fontWeight: FontWeight.w700,
+                                      color: isDark
+                                          ? Colors.white
+                                          : Colors.black87,
+                                      fontFamily: null,
+                                    ),
+                                  ),
+                                  SizedBox(height: 3 * scale),
+                                  Text(
+                                    countLabel,
+                                    style: TextStyle(
+                                      fontSize: 12.5 * scale,
+                                      color: isDark
+                                          ? Colors.white38
+                                          : Colors.black45,
+                                      fontFamily: null,
+                                    ),
+                                  ),
+                                ],
                               ),
-                              SizedBox(width: 4 * scale),
-                            ],
-                            GestureDetector(
-                              onTap: () => Navigator.of(context).pop(),
-                              child: MouseRegion(
-                                cursor: SystemMouseCursors.click,
-                                child: Icon(
-                                  Icons.close_rounded,
-                                  size: 16 * scale,
-                                  color: isDark
-                                      ? Colors.white38
-                                      : Colors.black38,
-                                ),
-                              ),
+                            ),
+                            SizedBox(height: 20 * scale),
+                            _buildProfileSharedMediaSection(
+                              isDark,
+                              scale,
+                              mediaFuture,
+                              initialTab: selectedMediaTab,
+                              onTabSelected: (index) => selectedMediaTab = index,
                             ),
                           ],
                         ),
-                      ],
-                    ),
-                  ),
-                  Flexible(
-                    child: SingleChildScrollView(
-                      padding: EdgeInsets.fromLTRB(
-                        20 * scale,
-                        8 * scale,
-                        20 * scale,
-                        20 * scale,
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Center(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                _buildAvatar(
-                                  avatarUrl,
-                                  name,
-                                  40 * scale,
-                                  scale,
-                                  isDark,
-                                  avatarGradient: gradient,
-                                ),
-                                SizedBox(height: 14 * scale),
-                                Text(
-                                  name,
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(
-                                    fontSize: 19 * scale,
-                                    fontWeight: FontWeight.w700,
-                                    color: isDark
-                                        ? Colors.white
-                                        : Colors.black87,
-                                    fontFamily: null,
-                                  ),
-                                ),
-                                SizedBox(height: 3 * scale),
-                                Text(
-                                  l10n?.subscribersCount(subsCount) ??
-                                      '$subsCount подписчиков',
-                                  style: TextStyle(
-                                    fontSize: 12.5 * scale,
-                                    color: isDark
-                                        ? Colors.white38
-                                        : Colors.black45,
-                                    fontFamily: null,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          SizedBox(height: 20 * scale),
-                          _buildProfileSharedMediaSection(isDark, scale),
-                        ],
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 
@@ -6391,6 +6351,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
     final scale = scaleProvider.scale;
 
     final name = l10n?.savedMessages ?? 'Избранное';
+    final mediaFuture = _loadProfileMedia();
 
     showGeneralDialog(
       context: context,
@@ -6546,7 +6507,11 @@ class _MessengerScreenState extends State<MessengerScreen> {
                             ),
                           ),
                           SizedBox(height: 20 * scale),
-                          _buildProfileSharedMediaSection(isDark, scale),
+                          _buildProfileSharedMediaSection(
+                            isDark,
+                            scale,
+                            mediaFuture,
+                          ),
                         ],
                       ),
                     ),
@@ -6567,6 +6532,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
     required String username,
     required String birthday,
     required int? age,
+    XbProfilePalette? palette,
   }) {
     final tiles = <Widget>[];
     final l10n = AppLocalizations.of(context);
@@ -6596,6 +6562,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
           value,
           label,
           copyable: copyable,
+          palette: palette,
         ),
       );
     }
@@ -6634,7 +6601,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
             style: TextStyle(
               fontSize: 12 * scale,
               color:
-                  context.xnxColor("text-muted") ??
+                  palette?.muted ?? context.xnxColor("text-muted") ??
                   (isDark ? Colors.white38 : Colors.black38),
               fontFamily: null,
             ),
@@ -6645,14 +6612,12 @@ class _MessengerScreenState extends State<MessengerScreen> {
 
     return Container(
       decoration: BoxDecoration(
-        color: isDark
-            ? Colors.white.withOpacity(0.03)
-            : Colors.black.withOpacity(0.02),
+        color: palette?.surface ??
+            (isDark ? Colors.white.withOpacity(0.03) : Colors.black.withOpacity(0.02)),
         borderRadius: BorderRadius.circular(12 * scale),
         border: Border.all(
-          color: isDark
-              ? Colors.white.withOpacity(0.05)
-              : Colors.black.withOpacity(0.04),
+          color: palette?.border ??
+              (isDark ? Colors.white.withOpacity(0.05) : Colors.black.withOpacity(0.04)),
         ),
       ),
       padding: EdgeInsets.all(4 * scale),
@@ -6675,6 +6640,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
     String value,
     String label, {
     bool copyable = true,
+    XbProfilePalette? palette,
   }) {
     return Material(
       color: Colors.transparent,
@@ -6715,7 +6681,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
                 child: Icon(
                   icon,
                   size: 16 * scale,
-                  color: isDark ? Colors.white60 : Colors.black54,
+                  color: palette?.accent ?? (isDark ? Colors.white60 : Colors.black54),
                 ),
               ),
               SizedBox(width: 12 * scale),
@@ -6730,7 +6696,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
                         fontWeight: FontWeight.w500,
                         height: 1.35,
                         color:
-                            context.xnxColor("text") ??
+                            palette?.text ?? context.xnxColor("text") ??
                             (isDark ? Colors.white : Colors.black87),
                         fontFamily: null,
                       ),
@@ -6741,7 +6707,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
                       style: TextStyle(
                         fontSize: 10.5 * scale,
                         color:
-                            context.xnxColor("text-muted") ??
+                            palette?.muted ?? context.xnxColor("text-muted") ??
                             (isDark ? Colors.white38 : Colors.black38),
                         fontFamily: null,
                       ),
@@ -6756,7 +6722,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
                     Icons.copy_rounded,
                     size: 14 * scale,
                     color:
-                        context.xnxColor("border") ??
+                        palette?.accent ?? context.xnxColor("border") ??
                         (isDark ? Colors.white24 : Colors.black26),
                   ),
                 ),
@@ -6767,221 +6733,101 @@ class _MessengerScreenState extends State<MessengerScreen> {
     );
   }
 
-  Widget _buildProfileSharedMediaSection(bool isDark, double scale) {
+  Future<ProfileMediaIndex> _loadProfileMedia() {
+    if (_messages.isEmpty) return SynchronousFuture(ProfileMediaIndex());
+
+    final ProfileMediaSource source = (
+      messages: _messages.whereType<Map<String, dynamic>>().toList(),
+      decryptedMessages: Map.of(_decryptedMessages),
+      fileMetadata: Map.of(_fileMetadataCache),
+      apiBaseUrl: ApiService.baseUrl,
+    );
+    return WidgetsBinding.instance.endOfFrame.then(
+      (_) => compute(
+        buildProfileMediaIndex,
+        source,
+        debugLabel: 'profile-media-index',
+      ),
+    );
+  }
+
+  Widget _buildProfileSharedMediaSection(
+    bool isDark,
+    double scale,
+    Future<ProfileMediaIndex> mediaFuture, {
+    XbProfilePalette? palette,
+    int initialTab = 0,
+    ValueChanged<int>? onTabSelected,
+  }) {
+    var selectedTab = initialTab;
+    return FutureBuilder<ProfileMediaIndex>(
+      future: mediaFuture,
+      builder: (context, snapshot) => _buildProfileMediaTabs(
+        context,
+        snapshot.data,
+        isDark,
+        scale,
+        palette: palette,
+        initialTab: selectedTab,
+        onTabSelected: (index) {
+          selectedTab = index;
+          onTabSelected?.call(index);
+        },
+        loading: snapshot.connectionState == ConnectionState.waiting,
+      ),
+    );
+  }
+
+  Widget _buildProfileMediaTabs(
+    BuildContext context,
+    ProfileMediaIndex? media,
+    bool isDark,
+    double scale, {
+    required XbProfilePalette? palette,
+    required int initialTab,
+    required ValueChanged<int>? onTabSelected,
+    required bool loading,
+  }) {
     final l10n = AppLocalizations.of(context);
-
-    final mediaList = <Map<String, dynamic>>[];
-    final filesList = <Map<String, dynamic>>[];
-    final musicList = <Map<String, dynamic>>[];
-    final voiceList = <Map<String, dynamic>>[];
-    final linksList = <Map<String, dynamic>>[];
-
-
-    for (final msg in _messages) {
-      final customPayload = _getCustomPayload(msg);
-      final attachedFileId =
-          msg['attached_file_id']?.toString() ?? msg['file_id']?.toString();
-
-      final basePayload =
-          customPayload ??
-          (attachedFileId != null
-              ? {
-                  'type':
-                      msg['attached_file_kind'] ??
-                      msg['file_type'] ??
-                      msg['attached_file_type'] ??
-                      'file',
-                  'file_id': attachedFileId,
-                  'file_name':
-                      msg['attached_file_name'] ??
-                      msg['file_name'] ??
-                      (l10n?.file ?? 'Файл'),
-                  'file_url': msg['attached_file_url'] ?? msg['file_url'],
-                  'mime_type':
-                      msg['attached_file_type'] ?? msg['mime_type'] ?? '',
-                }
-              : null);
-      final payload = basePayload == null
-          ? null
-          : audioPayloadWithMetadata(
-              basePayload,
-              msg,
-              attachedFileId == null
-                  ? null
-                  : _fileMetadataCache[attachedFileId],
-            );
-
-      final msgType =
-          (payload?['type'] ??
-                  payload?['message_type'] ??
-                  msg['message_type'] ??
-                  msg['type'])
-              ?.toString()
-              .toLowerCase() ??
-          '';
-
-      String fileUrl =
-          (payload?['file_url'] ??
-                  payload?['media_url'] ??
-                  payload?['url'] ??
-                  msg['file_url'] ??
-                  msg['media_url'] ??
-                  msg['url'])
-              ?.toString() ??
-          '';
-      if (fileUrl.isEmpty && payload?['file_id'] != null) {
-        final fileId = payload!['file_id'].toString();
-        final uri = Uri.parse(ApiService.baseUrl);
-        final port = uri.hasPort ? ':${uri.port}' : '';
-        final host = '${uri.scheme}://${uri.host}$port';
-        fileUrl = '$host/api/files/download/$fileId/';
-      }
-
-      final fileName =
-          (payload?['file_name'] ??
-                  payload?['name'] ??
-                  msg['file_name'] ??
-                  msg['name'])
-              ?.toString() ??
-          '';
-      final rawText =
-          (msg['content'] ?? msg['text'] ?? msg['decrypted_text'])
-              ?.toString() ??
-          '';
-      final decryptedText = _decryptedMessages[msg['id']] ?? rawText;
-      final text = decryptedText.trim().startsWith('{') ? '' : decryptedText;
-
-      final lowerUrl = fileUrl.toLowerCase();
-      final lowerName = fileName.toLowerCase();
-      final mimeType =
-          (payload?['mime_type'] ?? msg['mime_type'])
-              ?.toString()
-              .toLowerCase() ??
-          '';
-
-      final isMediaExt =
-          lowerUrl.endsWith('.jpg') ||
-          lowerUrl.endsWith('.jpeg') ||
-          lowerUrl.endsWith('.png') ||
-          lowerUrl.endsWith('.webp') ||
-          lowerUrl.endsWith('.gif') ||
-          lowerUrl.endsWith('.mp4') ||
-          lowerUrl.endsWith('.mov') ||
-          lowerName.endsWith('.jpg') ||
-          lowerName.endsWith('.jpeg') ||
-          lowerName.endsWith('.png') ||
-          lowerName.endsWith('.webp') ||
-          lowerName.endsWith('.gif') ||
-          lowerName.endsWith('.mp4') ||
-          lowerName.endsWith('.mov');
-
-      final isVoiceMsg =
-          msgType == 'voice' ||
-          msgType == 'recording_voice' ||
-          msgType == 'recording_video' ||
-          mimeType.contains('opus');
-
-      final isMusicMsg =
-          msgType == 'audio' ||
-          (payload != null && _isAudioFile(payload)) ||
-          _isAudioFile(msg) ||
-          lowerUrl.endsWith('.mp3') ||
-          lowerUrl.endsWith('.m4a') ||
-          lowerUrl.endsWith('.flac') ||
-          lowerUrl.endsWith('.aac') ||
-          lowerUrl.endsWith('.ogg') ||
-          lowerUrl.endsWith('.wav') ||
-          lowerName.endsWith('.mp3') ||
-          lowerName.endsWith('.m4a') ||
-          lowerName.endsWith('.flac') ||
-          lowerName.endsWith('.aac') ||
-          lowerName.endsWith('.ogg') ||
-          lowerName.endsWith('.wav');
-
-      if (fileUrl.isNotEmpty || payload != null) {
-        if (isVoiceMsg) {
-          voiceList.add({
-            'url': fileUrl,
-            'name': fileName.isNotEmpty
-                ? fileName
-                : (l10n?.voiceMessage ?? 'Голосовое сообщение'),
-            'msg': msg,
-          });
-        } else if (isMusicMsg) {
-          musicList.add({
-            'url': fileUrl,
-            'name': fileName.isNotEmpty
-                ? fileName
-                : (l10n?.music ?? 'Аудиозапись'),
-            'msg': msg,
-          });
-        } else if (isMediaExt ||
-            msgType == 'image' ||
-            msgType == 'video' ||
-            msgType == 'photo') {
-          mediaList.add({
-            'url': fileUrl,
-            'name': fileName.isNotEmpty
-                ? fileName
-                : (l10n?.media ?? 'Медиафайлы'),
-            'msg': msg,
-          });
-        } else {
-          filesList.add({
-            'url': fileUrl,
-            'name': fileName.isNotEmpty ? fileName : (l10n?.file ?? 'Файл'),
-            'msg': msg,
-          });
-        }
-      }
-
-      if (text.isNotEmpty) {
-        final matches = findMessageLinks(text);
-        for (final match in matches) {
-          linksList.add({'url': match.uri.toString(), 'msg': msg});
-        }
-      }
-    }
-
     final tabs = [
       {
         'title': l10n?.media ?? 'Медиа',
         'icon': Icons.image_rounded,
-        'count': mediaList.length,
-        'items': mediaList,
+        'count': media?.media.length ?? 0,
+        'items': media?.media ?? const <ProfileMediaItem>[],
       },
       {
         'title': l10n?.files ?? 'Файлы',
         'icon': Icons.description_rounded,
-        'count': filesList.length,
-        'items': filesList,
+        'count': media?.files.length ?? 0,
+        'items': media?.files ?? const <ProfileMediaItem>[],
       },
       {
         'title': l10n?.music ?? 'Музыка',
         'icon': Icons.music_note_rounded,
-        'count': musicList.length,
-        'items': musicList,
+        'count': media?.music.length ?? 0,
+        'items': media?.music ?? const <ProfileMediaItem>[],
       },
       {
         'title': l10n?.voice ?? 'Голосовые',
         'icon': Icons.mic_rounded,
-        'count': voiceList.length,
-        'items': voiceList,
+        'count': media?.voice.length ?? 0,
+        'items': media?.voice ?? const <ProfileMediaItem>[],
       },
       {
         'title': l10n?.links ?? 'Ссылки',
         'icon': Icons.link_rounded,
-        'count': linksList.length,
-        'items': linksList,
+        'count': media?.links.length ?? 0,
+        'items': media?.links ?? const <ProfileMediaItem>[],
       },
     ];
 
-    int activeTabIndex = 0;
+    int activeTabIndex = initialTab;
 
     return StatefulBuilder(
       builder: (context, setTabState) {
         final activeTab = tabs[activeTabIndex];
-        final items = activeTab['items'] as List<Map<String, dynamic>>;
+        final items = activeTab['items'] as List<ProfileMediaItem>;
 
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -7000,26 +6846,27 @@ class _MessengerScreenState extends State<MessengerScreen> {
                         onTap: () {
                           setTabState(() {
                             activeTabIndex = i;
+                            onTabSelected?.call(i);
                           });
                         },
                         borderRadius: BorderRadius.circular(10 * scale),
                         child: Container(
                           height: 44 * scale,
                           decoration: BoxDecoration(
-                            color: isSelected
+                            color: palette?.surface ?? (isSelected
                                 ? (isDark
                                       ? Colors.white.withOpacity(0.08)
                                       : Colors.black.withOpacity(0.06))
                                 : (isDark
                                       ? Colors.white.withOpacity(0.02)
-                                      : Colors.black.withOpacity(0.01)),
+                                      : Colors.black.withOpacity(0.01))),
                             borderRadius: BorderRadius.circular(10 * scale),
                             border: Border.all(
                               color: isSelected
-                                  ? const Color(0xFF2563EB)
-                                  : (isDark
+                                  ? (palette?.accent ?? const Color(0xFF2563EB))
+                                  : (palette?.border ?? (isDark
                                         ? Colors.white.withOpacity(0.04)
-                                        : Colors.black.withOpacity(0.04)),
+                                        : Colors.black.withOpacity(0.04))),
                               width: isSelected ? 1.5 : 1.0,
                             ),
                           ),
@@ -7033,7 +6880,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
                                     tab['icon'] as IconData,
                                     size: 12 * scale,
                                     color: isSelected
-                                        ? const Color(0xFF2563EB)
+                                        ? (palette?.accent ?? const Color(0xFF2563EB))
                                         : (isDark
                                               ? Colors.white38
                                               : Colors.black38),
@@ -7050,9 +6897,8 @@ class _MessengerScreenState extends State<MessengerScreen> {
                                             ? FontWeight.w600
                                             : FontWeight.w400,
                                         color: isSelected
-                                            ? (isDark
-                                                  ? Colors.white
-                                                  : Colors.black87)
+                                            ? (palette?.accent ??
+                                                (isDark ? Colors.white : Colors.black87))
                                             : (isDark
                                                   ? Colors.white38
                                                   : Colors.black38),
@@ -7069,8 +6915,8 @@ class _MessengerScreenState extends State<MessengerScreen> {
                                   style: TextStyle(
                                     fontSize: 8.0 * scale,
                                     color: isSelected
-                                        ? const Color(0xFF2563EB)
-                                        : (context.xnxColor("border") ??
+                                        ? (palette?.accent ?? const Color(0xFF2563EB))
+                                        : (palette?.muted ?? context.xnxColor("border") ??
                                               (isDark
                                                   ? Colors.white24
                                                   : Colors.black26)),
@@ -7089,16 +6935,12 @@ class _MessengerScreenState extends State<MessengerScreen> {
             ),
             SizedBox(height: 12 * scale),
             Container(
-              constraints: BoxConstraints(
-                minHeight: 80 * scale,
-                maxHeight: 200 * scale,
-              ),
+              height: (items.length * 36 + 16).clamp(80, 200) * scale,
               width: double.infinity,
               padding: EdgeInsets.all(8 * scale),
               decoration: BoxDecoration(
-                color: isDark
-                    ? Colors.white.withOpacity(0.02)
-                    : Colors.black.withOpacity(0.015),
+                color: palette?.surface ??
+                    (isDark ? Colors.white.withOpacity(0.02) : Colors.black.withOpacity(0.015)),
                 borderRadius: BorderRadius.circular(10 * scale),
                 border: Border.all(
                   color: isDark
@@ -7106,7 +6948,17 @@ class _MessengerScreenState extends State<MessengerScreen> {
                       : Colors.black.withOpacity(0.04),
                 ),
               ),
-              child: items.isEmpty
+              child: loading
+                  ? Center(
+                      child: SizedBox.square(
+                        dimension: 18 * scale,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: palette?.accent,
+                        ),
+                      ),
+                    )
+                  : items.isEmpty
                   ? Center(
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
@@ -7115,7 +6967,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
                             activeTab['icon'] as IconData,
                             size: 24 * scale,
                             color:
-                                context.xnxColor("border") ??
+                                palette?.muted ?? context.xnxColor("border") ??
                                 (isDark ? Colors.white24 : Colors.black26),
                           ),
                           SizedBox(height: 6 * scale),
@@ -7134,7 +6986,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
                             style: TextStyle(
                               fontSize: 11 * scale,
                               color:
-                                  context.xnxColor("text-muted") ??
+                                  palette?.muted ?? context.xnxColor("text-muted") ??
                                   (isDark ? Colors.white38 : Colors.black38),
                               fontFamily: null,
                             ),
@@ -7142,71 +6994,81 @@ class _MessengerScreenState extends State<MessengerScreen> {
                         ],
                       ),
                     )
-                  : SingleChildScrollView(
-                      child: Column(
-                        children: items.map((item) {
-                          final url = item['url']?.toString() ?? '';
-                          final name = item['name']?.toString() ?? url;
+                  : ListView.builder(
+                      key: ValueKey(activeTabIndex),
+                      primary: false,
+                      padding: EdgeInsets.zero,
+                      itemCount: items.length,
+                      itemBuilder: (context, index) {
+                        final item = items[index];
+                        final url = item.url;
+                        final name = item.name ??
+                            switch (activeTabIndex) {
+                              0 => l10n?.media ?? 'Медиафайлы',
+                              1 => l10n?.file ?? 'Файл',
+                              2 => l10n?.music ?? 'Аудиозапись',
+                              3 => l10n?.voiceMessage ?? 'Голосовое сообщение',
+                              _ => url,
+                            };
 
-                          return Padding(
-                            padding: EdgeInsets.symmetric(vertical: 4 * scale),
-                            child: Material(
-                              color: Colors.transparent,
-                              child: InkWell(
-                                onTap: () {
-                                  Clipboard.setData(ClipboardData(text: url));
-                                  CustomToast.show(
-                                    context,
-                                    l10n?.copied ?? 'Скопировано',
-                                    type: ToastType.success,
-                                  );
-                                },
-                                borderRadius: BorderRadius.circular(6 * scale),
-                                child: Padding(
-                                  padding: EdgeInsets.all(6 * scale),
-                                  child: Row(
-                                    children: [
-                                      Icon(
-                                        activeTab['icon'] as IconData,
-                                        size: 16 * scale,
-                                        color: const Color(0xFF2563EB),
-                                      ),
-                                      SizedBox(width: 8 * scale),
-                                      Expanded(
-                                        child: Text(
-                                          name,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                            fontSize: 12 * scale,
-                                            color:
-                                                context.xnxColor(
-                                                  "text-secondary",
-                                                ) ??
-                                                (isDark
-                                                    ? Colors.white70
-                                                    : Colors.black87),
-                                            fontFamily: null,
-                                          ),
+                        return Padding(
+                          padding: EdgeInsets.symmetric(vertical: 4 * scale),
+                          child: Material(
+                            color: Colors.transparent,
+                            child: InkWell(
+                              onTap: () {
+                                Clipboard.setData(ClipboardData(text: url));
+                                CustomToast.show(
+                                  context,
+                                  l10n?.copied ?? 'Скопировано',
+                                  type: ToastType.success,
+                                );
+                              },
+                              borderRadius: BorderRadius.circular(6 * scale),
+                              child: Padding(
+                                padding: EdgeInsets.all(6 * scale),
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      activeTab['icon'] as IconData,
+                                      size: 16 * scale,
+                                      color: (palette?.accent ?? const Color(0xFF2563EB)),
+                                    ),
+                                    SizedBox(width: 8 * scale),
+                                    Expanded(
+                                      child: Text(
+                                        name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 12 * scale,
+                                          color:
+                                              context.xnxColor(
+                                                "text-secondary",
+                                              ) ??
+                                              (isDark
+                                                  ? Colors.white70
+                                                  : Colors.black87),
+                                          fontFamily: null,
                                         ),
                                       ),
-                                      Icon(
-                                        Icons.copy_rounded,
-                                        size: 13 * scale,
-                                        color:
-                                            context.xnxColor("border") ??
-                                            (isDark
-                                                ? Colors.white24
-                                                : Colors.black26),
-                                      ),
-                                    ],
-                                  ),
+                                    ),
+                                    Icon(
+                                      Icons.copy_rounded,
+                                      size: 13 * scale,
+                                      color:
+                                          palette?.muted ?? context.xnxColor("border") ??
+                                          (isDark
+                                              ? Colors.white24
+                                              : Colors.black26),
+                                    ),
+                                  ],
                                 ),
                               ),
                             ),
-                          );
-                        }).toList(),
-                      ),
+                          ),
+                        );
+                      },
                     ),
             ),
           ],
@@ -7215,460 +7077,23 @@ class _MessengerScreenState extends State<MessengerScreen> {
     );
   }
 
-  void _showAccountSwitcherDialog(BuildContext context) {
-    final l10n = AppLocalizations.of(context);
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final scaleProvider = Provider.of<ScaleProvider>(context, listen: false);
-    final scale = scaleProvider.scale;
-
-    showGeneralDialog(
+  Future<void> _showAccountSwitcherDialog(BuildContext context) async {
+    final accounts = await AccountService().getAccounts();
+    if (!context.mounted) return;
+    final selected = await AccountSwitcherModal.show(
       context: context,
-      barrierLabel: "AccountSwitcher",
-      barrierDismissible: true,
-      barrierColor: isDark
-          ? Colors.black.withOpacity(0.85)
-          : Colors.black.withOpacity(0.3),
-      transitionDuration: const Duration(milliseconds: 200),
-      transitionBuilder: (context, anim1, anim2, child) {
-        return FadeTransition(
-          opacity: anim1,
-          child: ScaleTransition(
-            scale: Tween<double>(
-              begin: 0.98,
-              end: 1.0,
-            ).animate(CurvedAnimation(parent: anim1, curve: Curves.easeOut)),
-            child: child,
-          ),
-        );
+      accounts: accounts,
+      activeUserId: _myId,
+      onAdd: () {
+        if (context.mounted) Navigator.of(context).pushNamed('/login');
       },
-      pageBuilder: (context, anim1, anim2) {
-        return StatefulBuilder(
-          builder: (context, setModalState) {
-            final screenSize = MediaQuery.of(context).size;
-            final bgColor =
-                context.xnxColor("surface") ??
-                (isDark ? const Color(0xFF0C0C0C) : Colors.white);
-            final borderColor =
-                context.xnxColor("border") ??
-                (isDark ? const Color(0xFF1E1E1E) : const Color(0xFFEBEBEB));
-
-            return Material(
-              type: MaterialType.transparency,
-              child: Center(
-                child: Container(
-                  width: 340 * scale,
-                  constraints: BoxConstraints(
-                    maxHeight: screenSize.height * 0.75,
-                  ),
-                  margin: EdgeInsets.all(20 * scale),
-                  decoration: BoxDecoration(
-                    color: bgColor,
-                    borderRadius: BorderRadius.circular(12 * scale),
-                    border: Border.all(color: borderColor, width: 1),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withOpacity(isDark ? 0.6 : 0.06),
-                        blurRadius: 24 * scale,
-                        offset: Offset(0, 8 * scale),
-                      ),
-                    ],
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      // Header
-                      Padding(
-                        padding: EdgeInsets.fromLTRB(
-                          20 * scale,
-                          20 * scale,
-                          20 * scale,
-                          12 * scale,
-                        ),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text(
-                              l10n?.accountsTitle ?? 'АККАУНТЫ',
-                              style: TextStyle(
-                                fontSize: 10 * scale,
-                                fontWeight: FontWeight.w600,
-                                letterSpacing: 1.5 * scale,
-                                color:
-                                    context.xnxColor("text-muted") ??
-                                    (isDark ? Colors.white38 : Colors.black38),
-                                fontFamily: null,
-                              ),
-                            ),
-                            GestureDetector(
-                              onTap: () => Navigator.of(context).pop(),
-                              child: MouseRegion(
-                                cursor: SystemMouseCursors.click,
-                                child: Icon(
-                                  Icons.close_rounded,
-                                  size: 16 * scale,
-                                  color: isDark
-                                      ? Colors.white38
-                                      : Colors.black38,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-
-                      // Accounts List
-                      Flexible(
-                        child: SingleChildScrollView(
-                          padding: EdgeInsets.symmetric(horizontal: 10 * scale),
-                          child: FutureBuilder<List<AccountInfo>>(
-                            future: AccountService().getAccounts(),
-                            builder: (context, snapshot) {
-                              if (!snapshot.hasData) {
-                                return Padding(
-                                  padding: EdgeInsets.symmetric(
-                                    vertical: 20 * scale,
-                                  ),
-                                  child: Center(
-                                    child: SizedBox(
-                                      width: 16 * scale,
-                                      height: 16 * scale,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 1.5,
-                                        color: Colors.grey,
-                                      ),
-                                    ),
-                                  ),
-                                );
-                              }
-
-                              final accounts = snapshot.data!;
-
-                              return Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  ...accounts.map((acc) {
-                                    final isActive = acc.userId == _myId;
-
-                                    return Padding(
-                                      padding: EdgeInsets.symmetric(
-                                        vertical: 2 * scale,
-                                      ),
-                                      child: Container(
-                                        decoration: BoxDecoration(
-                                          color: isActive
-                                              ? (isDark
-                                                    ? Colors.white.withOpacity(
-                                                        0.04,
-                                                      )
-                                                    : Colors.black.withOpacity(
-                                                        0.03,
-                                                      ))
-                                              : Colors.transparent,
-                                          borderRadius: BorderRadius.circular(
-                                            8 * scale,
-                                          ),
-                                        ),
-                                        child: Material(
-                                          color: Colors.transparent,
-                                          child: InkWell(
-                                            onTap: isActive
-                                                ? null
-                                                : () {
-                                                    Navigator.of(context).pop();
-                                                    _switchAccount(acc.userId);
-                                                  },
-                                            hoverColor: isDark
-                                                ? Colors.white.withOpacity(0.06)
-                                                : Colors.black.withOpacity(
-                                                    0.04,
-                                                  ),
-                                            splashColor: isDark
-                                                ? Colors.white.withOpacity(0.12)
-                                                : Colors.black.withOpacity(
-                                                    0.08,
-                                                  ),
-                                            highlightColor: isDark
-                                                ? Colors.white.withOpacity(0.04)
-                                                : Colors.black.withOpacity(
-                                                    0.03,
-                                                  ),
-                                            borderRadius: BorderRadius.circular(
-                                              8 * scale,
-                                            ),
-                                            child: Padding(
-                                              padding: EdgeInsets.symmetric(
-                                                horizontal: 10 * scale,
-                                                vertical: 8 * scale,
-                                              ),
-                                              child: Row(
-                                                children: [
-                                                  _buildAvatar(
-                                                    acc.avatarUrl,
-                                                    (acc.firstName != null &&
-                                                            acc
-                                                                .firstName!
-                                                                .isNotEmpty)
-                                                        ? acc.firstName!
-                                                        : acc.username,
-                                                    16 * scale,
-                                                    1.0,
-                                                    isDark,
-                                                    avatarGradient:
-                                                        acc.avatarGradient,
-                                                  ),
-                                                  SizedBox(width: 10 * scale),
-                                                  Expanded(
-                                                    child: Column(
-                                                      crossAxisAlignment:
-                                                          CrossAxisAlignment
-                                                              .start,
-                                                      children: [
-                                                        Text(
-                                                          (acc.firstName !=
-                                                                      null &&
-                                                                  acc
-                                                                      .firstName!
-                                                                      .isNotEmpty)
-                                                              ? acc.firstName!
-                                                              : acc.username,
-                                                          style: TextStyle(
-                                                            fontWeight: isActive
-                                                                ? FontWeight
-                                                                      .w500
-                                                                : FontWeight
-                                                                      .w400,
-                                                            fontSize:
-                                                                13 * scale,
-                                                            color: isDark
-                                                                ? Colors.white70
-                                                                : Colors
-                                                                      .black87,
-                                                            fontFamily: null,
-                                                          ),
-                                                        ),
-                                                        if (acc.firstName !=
-                                                                null &&
-                                                            acc
-                                                                .firstName!
-                                                                .isNotEmpty) ...[
-                                                          SizedBox(
-                                                            height: 1 * scale,
-                                                          ),
-                                                          Text(
-                                                            '@${acc.username}',
-                                                            style: TextStyle(
-                                                              fontSize:
-                                                                  10.5 * scale,
-                                                              color: isDark
-                                                                  ? Colors
-                                                                        .white38
-                                                                  : Colors
-                                                                        .black38,
-                                                              fontFamily: null,
-                                                            ),
-                                                          ),
-                                                        ],
-                                                      ],
-                                                    ),
-                                                  ),
-                                                  SizedBox(width: 8 * scale),
-                                                  if (isActive)
-                                                    Icon(
-                                                      Icons.check_rounded,
-                                                      color:
-                                                          context.xnxColor(
-                                                            "text-secondary",
-                                                          ) ??
-                                                          (isDark
-                                                              ? Colors.white70
-                                                              : Colors.black87),
-                                                      size: 14 * scale,
-                                                    )
-                                                  else
-                                                    GestureDetector(
-                                                      onTap: () async {
-                                                        final l10n =
-                                                            AppLocalizations.of(
-                                                              context,
-                                                            );
-                                                        final confirmed = await showDialog<bool>(
-                                                          context: context,
-                                                          builder: (dialogContext) => AlertDialog(
-                                                            title: Text(
-                                                              l10n?.deleteAccount ??
-                                                                  'Удалить аккаунт',
-                                                            ),
-                                                            content: Text(
-                                                              '@${acc.username}',
-                                                            ),
-                                                            actions: [
-                                                              TextButton(
-                                                                onPressed: () =>
-                                                                    Navigator.pop(
-                                                                      dialogContext,
-                                                                      false,
-                                                                    ),
-                                                                child: Text(
-                                                                  l10n?.cancel ??
-                                                                      'Отмена',
-                                                                ),
-                                                              ),
-                                                              TextButton(
-                                                                onPressed: () =>
-                                                                    Navigator.pop(
-                                                                      dialogContext,
-                                                                      true,
-                                                                    ),
-                                                                child: Text(
-                                                                  l10n?.delete ??
-                                                                      'Удалить',
-                                                                ),
-                                                              ),
-                                                            ],
-                                                          ),
-                                                        );
-                                                        if (confirmed != true) {
-                                                          return;
-                                                        }
-                                                        try {
-                                                          await AccountService()
-                                                              .removeAccount(
-                                                                acc.userId,
-                                                              );
-                                                          setModalState(() {});
-                                                          final updated =
-                                                              await AccountService()
-                                                                  .getAccounts();
-                                                          if (mounted) {
-                                                            setState(() {
-                                                              _accounts =
-                                                                  updated;
-                                                            });
-                                                          }
-                                                        } catch (error) {
-                                                          if (mounted) {
-                                                            CustomToast.show(
-                                                              context,
-                                                              l10n?.serverError ??
-                                                                  'Не удалось удалить аккаунт',
-                                                              type: ToastType
-                                                                  .error,
-                                                            );
-                                                          }
-                                                        }
-                                                      },
-                                                      child: MouseRegion(
-                                                        cursor:
-                                                            SystemMouseCursors
-                                                                .click,
-                                                        child: Padding(
-                                                          padding:
-                                                              EdgeInsets.all(
-                                                                4 * scale,
-                                                              ),
-                                                          child: Icon(
-                                                            Icons.close_rounded,
-                                                            size: 14 * scale,
-                                                            color: isDark
-                                                                ? Colors.white38
-                                                                : Colors
-                                                                      .black38,
-                                                          ),
-                                                        ),
-                                                      ),
-                                                    ),
-                                                ],
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    );
-                                  }).toList(),
-
-                                  SizedBox(height: 12 * scale),
-
-                                  if (accounts.length <
-                                      AccountService.maxAccounts)
-                                    Padding(
-                                      padding: EdgeInsets.symmetric(
-                                        horizontal: 4 * scale,
-                                        vertical: 8 * scale,
-                                      ),
-                                      child: SizedBox(
-                                        width: double.infinity,
-                                        height: 36 * scale,
-                                        child: ElevatedButton(
-                                          style: ElevatedButton.styleFrom(
-                                            backgroundColor: isDark
-                                                ? Colors.white
-                                                : Colors.black,
-                                            foregroundColor: isDark
-                                                ? Colors.black
-                                                : Colors.white,
-                                            elevation: 0,
-                                            shape: RoundedRectangleBorder(
-                                              borderRadius:
-                                                  BorderRadius.circular(
-                                                    6 * scale,
-                                                  ),
-                                            ),
-                                            padding: EdgeInsets.zero,
-                                          ),
-                                          onPressed: () {
-                                            Navigator.of(context).pop();
-                                            Navigator.of(
-                                              context,
-                                            ).pushNamed('/login');
-                                          },
-                                          child: Text(
-                                            l10n?.addAccount ??
-                                                'Добавить аккаунт',
-                                            style: TextStyle(
-                                              fontWeight: FontWeight.w500,
-                                              fontSize: 12 * scale,
-                                              fontFamily: null,
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    )
-                                  else
-                                    Padding(
-                                      padding: EdgeInsets.symmetric(
-                                        vertical: 12 * scale,
-                                      ),
-                                      child: Center(
-                                        child: Text(
-                                          l10n?.accountLimitNotice ??
-                                              'Лимит 5 аккаунтов',
-                                          style: TextStyle(
-                                            color: isDark
-                                                ? Colors.white38
-                                                : Colors.black38,
-                                            fontSize: 11 * scale,
-                                            fontFamily: null,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                ],
-                              );
-                            },
-                          ),
-                        ),
-                      ),
-                      SizedBox(height: 12 * scale),
-                    ],
-                  ),
-                ),
-              ),
-            );
-          },
-        );
+      onRemove: (account) async {
+        await AccountService().removeAccount(account.userId);
+        final updated = await AccountService().getAccounts();
+        if (mounted) setState(() => _accounts = updated);
       },
     );
+    if (selected != null && mounted) await _switchAccount(selected.userId);
   }
 
   @override
@@ -8167,19 +7592,15 @@ class _MessengerScreenState extends State<MessengerScreen> {
                           ),
                           child: Row(
                             children: [
-                              // Avatar (smaller, e.g.loc_30 * scale width/height)
-                              _buildAvatar(
-                                _myProfile != null
-                                    ? (_myProfile!['avatar'] as String? ??
-                                          _myProfile!['avatar_url'] as String?)
-                                    : null,
-                                realName,
-                                15 * scale,
-                                1.0,
-                                isDark,
-                                avatarGradient: _myProfile != null
-                                    ? _myProfile!['avatar_gradient'] as String?
-                                    : null,
+                              AccountAvatar(
+                                name: realName,
+                                diameter: 30 * scale,
+                                isDark: isDark,
+                                avatarUrl:
+                                    _myProfile?['avatar_url']?.toString() ??
+                                    _myProfile?['avatar']?.toString(),
+                                avatarGradient: _myProfile?['avatar_gradient']
+                                    ?.toString(),
                               ),
                               const SizedBox(width: 10),
                               // User Real Name (smaller text)
@@ -8188,8 +7609,11 @@ class _MessengerScreenState extends State<MessengerScreen> {
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
-                                    Text(
+                                    XbDisplayName(
                                       realName,
+                                      dio: _apiService.dio,
+                                      person: _myProfile,
+                                      lookupIfMissing: true,
                                       style: TextStyle(
                                         fontWeight: FontWeight.w600,
                                         fontSize: 13 * scale,
@@ -8243,6 +7667,14 @@ class _MessengerScreenState extends State<MessengerScreen> {
     );
   }
 
+  Map? _displayPeer(dynamic peer) {
+    if (peer is! Map) return null;
+    final id = int.tryParse(xbPeerId(peer) ?? '');
+    final profile = id == null ? null : _userProfileCache[id];
+    if (profile == null) return peer;
+    return {...peer, ...profile};
+  }
+
   Widget _buildChatItem(
     Map<String, dynamic> chat,
     bool isSelected,
@@ -8251,6 +7683,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
   ) {
     final chatType = chat['chat_type'] as String?;
     final displayName = _getChatName(chat);
+    final person = chatType == 'personal' ? _displayPeer(chat['other_user']) : null;
     final isPinned = chat['is_pinned'] as bool? ?? false;
     final isMuted = chat['is_muted'] as bool? ?? false;
     final dynamic rawUnread = chat['unread_count'];
@@ -8485,8 +7918,11 @@ class _MessengerScreenState extends State<MessengerScreen> {
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
                         Expanded(
-                          child: Text(
+                          child: XbDisplayName(
                             displayName,
+                            dio: _apiService.dio,
+                            person: person,
+                            lookupIfMissing: isSelected,
                             style: TextStyle(
                               fontWeight: FontWeight.bold,
                               fontSize: 14 * scale,
@@ -8767,26 +8203,17 @@ class _MessengerScreenState extends State<MessengerScreen> {
 
     return ClipRRect(
       borderRadius: effectiveBorderRadius,
-      child: Image.network(
-        fullUrl,
-        width: radius * 2,
-        height: radius * 2,
-        cacheWidth: (radius * 2 * MediaQuery.devicePixelRatioOf(context))
-            .ceil(),
-        cacheHeight: (radius * 2 * MediaQuery.devicePixelRatioOf(context))
-            .ceil(),
-        fit: BoxFit.cover,
-        errorBuilder: (context, error, stackTrace) {
-          print("Error loading avatar from network: $error");
-          return _buildInitialsAvatar(
-            initials,
-            radius,
-            scale,
-            isDark,
-            avatarGradient: avatarGradient,
-            borderRadius: borderRadius,
-          );
-        },
+      child: PublicAvatarImage(
+        url: fullUrl,
+        size: radius * 2,
+        fallback: (_) => _buildInitialsAvatar(
+          initials,
+          radius,
+          scale,
+          isDark,
+          avatarGradient: avatarGradient,
+          borderRadius: borderRadius,
+        ),
         loadingBuilder: (context, child, loadingProgress) {
           if (loadingProgress == null) return child;
           return Container(
@@ -9022,6 +8449,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
     final chatIsDark = appearance.isChatBackgroundDark(isDark);
     final chatType = _selectedChat!['chat_type'] as String?;
     final otherUser = _selectedChat!['other_user'] as Map<String, dynamic>?;
+    final xbPeer = chatType == 'personal' ? xbPeerId(otherUser) : null;
     final isOnline =
         otherUser != null && (otherUser['is_online'] as bool? ?? false);
     final isBot =
@@ -9044,8 +8472,8 @@ class _MessengerScreenState extends State<MessengerScreen> {
       statusText = isBot
           ? (l10n?.bot_2712 ?? 'Бот')
           : (isOnline
-                ? (l10n?.online ?? 'в сети')
-                : _getUserOfflineStatusText(otherUser));
+                ? (_xbChatStyle?.text('status_online') ?? l10n?.online ?? 'в сети')
+                : (_xbChatStyle?.text('status_offline') ?? _getUserOfflineStatusText(otherUser)));
     } else if (chatType == 'group') {
       statusText = _getGroupStatusText(_selectedChat!);
     } else if (chatType == 'channel') {
@@ -9101,10 +8529,12 @@ class _MessengerScreenState extends State<MessengerScreen> {
                               otherUser,
                               displayName,
                             );
-                          } else if (chatType == 'group') {
-                            _showGroupProfileDialog(context, _selectedChat!);
-                          } else if (chatType == 'channel') {
-                            _showChannelProfileDialog(context, _selectedChat!);
+                          } else if (chatType == 'group' || chatType == 'channel') {
+                            _showCommunityProfileDialog(
+                              context,
+                              _selectedChat!,
+                              isGroup: chatType == 'group',
+                            );
                           } else if (chatType == 'favorites') {
                             _showFavoritesProfileDialog(
                               context,
@@ -9112,8 +8542,13 @@ class _MessengerScreenState extends State<MessengerScreen> {
                             );
                           }
                         },
-                        child: Text(
+                        child: XbDisplayName(
                           displayName,
+                          dio: _apiService.dio,
+                          person: _commentChannelId == null && chatType == 'personal'
+                              ? _displayPeer(otherUser)
+                              : null,
+                          lookupIfMissing: true,
                           style: TextStyle(
                             fontSize: 16 * scale,
                             fontWeight: FontWeight.bold,
@@ -9239,6 +8674,17 @@ class _MessengerScreenState extends State<MessengerScreen> {
                       ),
                     ),
                   ),
+                if (xbPeer != null)
+                  Positioned.fill(child: XbPeerDecoration(
+                    dio: _apiService.dio,
+                    userId: xbPeer,
+                    viewerId: _myId?.toString(),
+                    cache: _xbAppearanceCache,
+                    onChatStyle: (value) {
+                      if (mounted && xbPeerId(_selectedChat?['other_user']) == xbPeer) {
+                        setState(() => _xbCustomChat = (xbPeer, value));
+                      }
+                    })),
                 _isMessagesLoading
                     ? Center(child: CircularProgressIndicator())
                     : _messages.isEmpty
@@ -9721,12 +9167,12 @@ class _MessengerScreenState extends State<MessengerScreen> {
           'Добро пожаловать в канал! Здесь публикуются важные объявления и новости.';
       centerIcon = Icons.campaign_rounded;
     } else {
-      title = l10n?.noMessagesTitle ?? 'Нет сообщений';
-      subtitle = l10n?.noMessagesSubtitle ?? 'Начните общение прямо сейчас';
+      title = _xbChatStyle?.text('empty_title') ?? l10n?.noMessagesTitle ?? 'Нет сообщений';
+      subtitle = _xbChatStyle?.text('empty_description') ?? l10n?.noMessagesSubtitle ?? 'Начните общение прямо сейчас';
       centerIcon = Icons.chat_bubble_outline_rounded;
     }
 
-    final cardBg = isDark ? const Color(0xFF121212) : const Color(0xFFFFFFFF);
+    final cardBg = _xbChatStyle?.color('surface') ?? (isDark ? const Color(0xFF121212) : const Color(0xFFFFFFFF));
     final borderColor = isDark
         ? const Color(0xFF262626)
         : const Color(0xFFE5E5E5);
@@ -9867,20 +9313,8 @@ class _MessengerScreenState extends State<MessengerScreen> {
     );
   }
 
-  Map<String, dynamic>? _getCustomPayload(Map<String, dynamic> msg) {
-    final dynamic rawId = msg['id'];
-    final id = rawId is int ? rawId : (int.tryParse(rawId.toString()) ?? 0);
-    final decryptedText = _decryptedMessages[id] ?? msg['encrypted_text'] ?? "";
-    if (decryptedText.trim().startsWith('{')) {
-      try {
-        final parsed = jsonDecode(decryptedText);
-        if (parsed is Map<String, dynamic>) {
-          return parsed;
-        }
-      } catch (_) {}
-    }
-    return null;
-  }
+  Map<String, dynamic>? _getCustomPayload(Map<String, dynamic> msg) =>
+      parseMessageCustomPayload(msg, _decryptedMessages);
 
   List<PlaybackItem> _getMusicPlaylistFromChat() {
     final playlist = <PlaybackItem>[];
@@ -9926,7 +9360,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
       final type = payload['type']?.toString().toLowerCase() ?? '';
       if (type == 'voice' || type == 'video_message') continue;
 
-      if (type == 'audio' || _isAudioFile(payload)) {
+      if (type == 'audio' || isAudioAttachment(payload)) {
         final fileName =
             payload['file_name']?.toString() ??
             payload['name']?.toString() ??
@@ -10223,7 +9657,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
   ) {
     final replyAuthor =
         (msg['reply_author_name'] ??
-                msg['reply_author'] ??
+                (msg['reply_author'] is String ? msg['reply_author'] : null) ??
                 (AppLocalizations.of(context)?.soobschenie_3715 ?? 'Fallback'))
             .toString();
     final replyIdStr =
@@ -10291,8 +9725,10 @@ class _MessengerScreenState extends State<MessengerScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
-            Text(
+            XbDisplayName(
               replyAuthor,
+              dio: _apiService.dio,
+              person: msg['reply_author'] is Map ? msg['reply_author'] as Map : null,
               style: TextStyle(
                 fontSize: 11.5 * scale,
                 fontWeight: FontWeight.bold,
@@ -10369,6 +9805,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
 
   Widget _buildForwardedHeader(
     String authorName,
+    Map<String, dynamic>? person,
     Color foreground,
     double scale,
   ) {
@@ -10388,8 +9825,10 @@ class _MessengerScreenState extends State<MessengerScreen> {
             ),
           ),
           SizedBox(height: 2 * scale),
-          Text(
+          XbDisplayName(
             authorName,
+            dio: _apiService.dio,
+            person: person,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
@@ -10638,7 +10077,8 @@ class _MessengerScreenState extends State<MessengerScreen> {
         ? myColorResolution
         : otherColorResolution;
     final importedTheme = context.read<ThemeProvider>().xnxTheme;
-    final xnxBubble = importedTheme?.messageColor(
+    final xbDirection = usesMyBubble ? 'outgoing' : 'incoming';
+    final xnxBubble = _xbChatStyle?.color('${xbDirection}_bg') ?? importedTheme?.messageColor(
       outgoing: usesMyBubble,
       text: false,
       dark: isDark,
@@ -10650,7 +10090,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
         : (isDark
               ? const [Color(0xFF2B2B2B), Color(0xFF323232)]
               : const [Color(0xFFF7F7F7), Color(0xFFF0F0F0)]);
-    final xnxText = importedTheme?.messageColor(
+    final xnxText = _xbChatStyle?.color('${xbDirection}_text') ?? importedTheme?.messageColor(
       outgoing: usesMyBubble,
       text: true,
       dark: isDark,
@@ -10740,7 +10180,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
             .toLowerCase();
         final fileId = file['file_id']?.toString();
         if (fileId == null || fileId.isEmpty) continue;
-        if (_isAudioFile(file)) {
+        if (isAudioAttachment(file)) {
           if (audioIds.add(fileId)) {
             audioItems.add({
               ...file,
@@ -10853,6 +10293,17 @@ class _MessengerScreenState extends State<MessengerScreen> {
       );
     }
 
+    final markdown = msg['content_format'] == 'markdown';
+    Widget buildMessageText() => _buildFormattedText(
+      decryptedText,
+      TextStyle(
+        color: messageForeground,
+        fontSize: appearance.chatFontSize * scale,
+      ),
+      markdown: markdown,
+      messageId: (msg['id'] ?? msg['message_id'])?.toString(),
+    );
+
     final bubbleContent = GestureDetector(
       onTap: _commentChannelId == null && _messageAllowsUserActions(msg)
           ? () => setState(() => _replyingToMessage = msg)
@@ -10933,6 +10384,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
               if (showsForwardedFrom)
                 _buildForwardedHeader(
                   forwardedAuthorName,
+                  xbForwardedPerson(forwardedFrom),
                   messageForeground,
                   scale,
                 ),
@@ -10940,8 +10392,12 @@ class _MessengerScreenState extends State<MessengerScreen> {
               if (isChannelPostInGroup || (!isMe && isGroup))
                 Padding(
                   padding: const EdgeInsets.only(bottom: 4),
-                  child: Text(
+                  child: XbDisplayName(
                     isChannelPostInGroup ? channelPostName : authorFirstName,
+                    dio: _apiService.dio,
+                    person: isChannelPostInGroup || isChannel
+                        ? null
+                        : authorProfile?['name_emojis'] != null ? authorProfile : xbMessagePerson(msg),
                     style: TextStyle(
                       fontWeight: FontWeight.bold,
                       fontSize: 14,
@@ -11003,13 +10459,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
                 if (decryptedText.trim().isNotEmpty &&
                     !decryptedText.trim().startsWith('{')) ...[
                   const SizedBox(height: 8),
-                  _buildFormattedText(
-                    decryptedText,
-                    TextStyle(
-                      color: messageForeground,
-                      fontSize: appearance.chatFontSize * scale,
-                    ),
-                  ),
+                  buildMessageText(),
                 ],
               ] else if (documentItems.isNotEmpty || audioItems.isNotEmpty) ...[
                 for (final document in documentItems) ...[
@@ -11031,13 +10481,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
                 ],
                 if (decryptedText.trim().isNotEmpty &&
                     !decryptedText.trim().startsWith('{'))
-                  _buildFormattedText(
-                    decryptedText,
-                    TextStyle(
-                      color: messageForeground,
-                      fontSize: appearance.chatFontSize * scale,
-                    ),
-                  ),
+                  buildMessageText(),
               ] else if (customPayload != null &&
                   customPayload['type'] == 'voice')
                 _VoiceMessageBubblePlayer(
@@ -11064,7 +10508,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
                 )
               else if (customPayload != null &&
                   (customPayload['type'] == 'audio' ||
-                      _isAudioFile(customPayload))) ...[
+                      isAudioAttachment(customPayload))) ...[
                 _MusicMessageBubblePlayer(
                   payload: customPayload,
                   scale: scale,
@@ -11078,13 +10522,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
                 if (decryptedText.trim().isNotEmpty &&
                     !decryptedText.trim().startsWith('{')) ...[
                   SizedBox(height: 8),
-                  _buildFormattedText(
-                    decryptedText,
-                    TextStyle(
-                      color: messageForeground,
-                      fontSize: appearance.chatFontSize * scale,
-                    ),
-                  ),
+                  buildMessageText(),
                 ],
               ] else if (customPayload != null &&
                   customPayload['type'] == 'file') ...[
@@ -11096,13 +10534,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
                 if (decryptedText.trim().isNotEmpty &&
                     !decryptedText.trim().startsWith('{')) ...[
                   const SizedBox(height: 8),
-                  _buildFormattedText(
-                    decryptedText,
-                    TextStyle(
-                      color: messageForeground,
-                      fontSize: appearance.chatFontSize * scale,
-                    ),
-                  ),
+                  buildMessageText(),
                 ],
               ] else if (customPayload != null &&
                   customPayload['type'] == 'file_loading') ...[
@@ -11140,13 +10572,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
                 if (decryptedText.trim().isNotEmpty &&
                     !decryptedText.trim().startsWith('{')) ...[
                   const SizedBox(height: 8),
-                  _buildFormattedText(
-                    decryptedText,
-                    TextStyle(
-                      color: messageForeground,
-                      fontSize: appearance.chatFontSize * scale,
-                    ),
-                  ),
+                  buildMessageText(),
                 ],
               ] else if (customPayload != null &&
                   (msg['message_type'] == 'todo_list' ||
@@ -11167,13 +10593,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
               else if (customPayload != null && customPayload['type'] == 'call')
                 _buildCallWidget(customPayload, isMe, scale, messageForeground)
               else
-                _buildFormattedText(
-                  decryptedText,
-                  TextStyle(
-                    color: messageForeground,
-                    fontSize: appearance.chatFontSize * scale,
-                  ),
-                ),
+                buildMessageText(),
 
               MessageLinkPreview(
                 data: _messageLinkPreview(msg), foreground: messageForeground),
@@ -11338,6 +10758,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
         _webSocketService!.sendMessage({
           'type': 'remove_reaction',
           'message_id': msgId,
+          'emoji': emoji,
         });
       }
     } else {
@@ -11444,16 +10865,10 @@ class _MessengerScreenState extends State<MessengerScreen> {
           child: SizedBox(
             width: size,
             height: size,
-            child: Image.network(
-              fullUrl,
-              width: size,
-              height: size,
-              cacheWidth: (size * MediaQuery.devicePixelRatioOf(context))
-                  .ceil(),
-              cacheHeight: (size * MediaQuery.devicePixelRatioOf(context))
-                  .ceil(),
-              fit: BoxFit.cover,
-              errorBuilder: (_, __, ___) => _buildInitialsAvatar(
+            child: PublicAvatarImage(
+              url: fullUrl,
+              size: size,
+              fallback: (_) => _buildInitialsAvatar(
                 initials,
                 size / 2,
                 scale,
@@ -11531,9 +10946,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
 
   void _showBotButtonError(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message), backgroundColor: Colors.red.shade700),
-    );
+    CustomToast.show(context, message, type: ToastType.error);
   }
 
   Widget _buildReactionsRow(
@@ -11660,7 +11073,12 @@ class _MessengerScreenState extends State<MessengerScreen> {
                       width: (4 - (users.take(3).length - 1) * 4) * scale,
                     ),
                   ],
-                  Text(emoji, style: TextStyle(fontSize: 13 * scale)),
+                  XbReactionGlyph(
+                    dio: _apiService.dio,
+                    emoji: emoji,
+                    size: 13 * scale,
+                    messageId: msg['id'].toString(),
+                  ),
                   if (count > 1) ...[
                     SizedBox(width: 4 * scale),
                     Text(
@@ -12377,6 +11795,16 @@ class _MessengerScreenState extends State<MessengerScreen> {
                       ],
                     ),
                     const SizedBox(height: 10),
+                    TextButton(
+                      onPressed: () async {
+                        final emoji = await chooseXbReaction(dialogCtx, _apiService.dio);
+                        if (emoji != null && mounted && dialogCtx.mounted) {
+                          Navigator.pop(dialogCtx);
+                          _toggleReaction(msg, emoji);
+                        }
+                      },
+                      child: const Text('Кастомные реакции XB'),
+                    ),
                     TextField(
                       onChanged: (val) {
                         setModalState(() {
@@ -12867,8 +12295,10 @@ class _MessengerScreenState extends State<MessengerScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(
+                XbDisplayName(
                   'Ответ для $authorName',
+                  dio: _apiService.dio,
+                  person: xbMessagePerson(_replyingToMessage),
                   style: TextStyle(
                     color: const Color(0xFF2563EB),
                     fontSize: 12 * scale,
@@ -13223,6 +12653,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
                   child: BackdropFilter(
                     filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
                     child: Container(
+                      key: _composerBarKey,
                       padding: const EdgeInsets.symmetric(
                         horizontal: 8,
                         vertical: 4,
@@ -13296,14 +12727,19 @@ class _MessengerScreenState extends State<MessengerScreen> {
                                 size: 20,
                               ),
                               tooltip: l10n?.emoji ?? 'Эмодзи',
-                              onPressed: () => showEmojiPickerPanel(
-                                context: context,
-                                anchorKey: _emojiButtonKey,
-                                controller: _messageController,
-                                focusNode: _messageFocusNode,
-                                isDark: isDark,
-                              ),
+                              onPressed: () => _openMessageEmojiPanel(isDark),
                             ),
+                            if (FeatureFlags.xbSubscriptionEnabled)
+                              IconButton(
+                                tooltip: 'Редактор Markdown',
+                                onPressed: _openXbMarkdownComposer,
+                                icon: Icon(
+                                  Icons.code_rounded,
+                                  size: 20,
+                                  color: context.xnxColor('text-secondary') ??
+                                      (isDark ? Colors.white70 : Colors.black54),
+                                ),
+                              ),
                             // Text Field
                             Expanded(
                               child: TextField(
@@ -13514,7 +12950,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
                                 },
                                 decoration: InputDecoration(
                                   hintText:
-                                      l10n?.typeMessage ??
+                                      _xbChatStyle?.text('input_placeholder') ?? l10n?.typeMessage ??
                                       'Написать сообщение...',
                                   hintStyle: TextStyle(
                                     color: isDark
@@ -13596,25 +13032,23 @@ class _MessengerScreenState extends State<MessengerScreen> {
                                     _showSlowModeBlockedToast();
                                     return;
                                   }
-                                  final renderBox =
-                                      _attachmentKey.currentContext
-                                              ?.findRenderObject()
-                                          as RenderBox?;
-                                  if (renderBox != null) {
-                                    final position = renderBox.localToGlobal(
-                                      Offset.zero,
-                                    );
-                                    final size = renderBox.size;
-                                    final menuLeft =
-                                        position.dx +
-                                        (size.width / 2) -
-                                        (100.0 * scale);
-                                    final menuTop =
-                                        position.dy - (132.0 * scale) - 8;
-
+                                  final button = _attachmentKey.currentContext
+                                      ?.findRenderObject() as RenderBox?;
+                                  final composer = _composerBarKey.currentContext
+                                      ?.findRenderObject() as RenderBox?;
+                                  if (button != null && composer != null) {
+                                    final buttonOrigin =
+                                        button.localToGlobal(Offset.zero);
+                                    final composerOrigin =
+                                        composer.localToGlobal(Offset.zero);
                                     CustomContextMenu.show(
                                       context: context,
-                                      position: Offset(menuLeft, menuTop),
+                                      anchor: Rect.fromLTWH(
+                                        buttonOrigin.dx,
+                                        composerOrigin.dy,
+                                        button.size.width,
+                                        composer.size.height,
+                                      ),
                                       items: [
                                         CustomContextMenuItem(
                                           icon: FaIcon(
@@ -14023,7 +13457,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
   void _updateTodoLocalCompletion(
     String todoMsgId,
     int itemIndex,
-    bool isCompleted,
+    bool isCompleted, {Object? assignees}
   ) {
     setState(() {
       for (var m in _messages) {
@@ -14033,6 +13467,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
           );
           currentStatus[itemIndex.toString()] = isCompleted;
           m['completion_status'] = currentStatus;
+          if (assignees is Map) m['todo_assignees'] = assignees;
           break;
         }
       }
@@ -14102,13 +13537,9 @@ class _MessengerScreenState extends State<MessengerScreen> {
     final items = payload['items'] as List? ?? [];
     final todoMsgId = msg['message_id']?.toString() ?? '';
 
-    // Handle completion status map
-    final completionStatus = msg['completion_status'] is Map
-        ? msg['completion_status'] as Map
-        : (msg['completion_status'] is String &&
-                  (msg['completion_status'] as String).isNotEmpty
-              ? jsonDecode(msg['completion_status'] as String) as Map
-              : {});
+    final completionStatus = xbTodoMap(msg['completion_status']);
+    final assignees = xbTodoMap(msg['todo_assignees']);
+    final selfId = _myId?.toString();
 
     return Container(
       width: 260 * scale,
@@ -14140,26 +13571,26 @@ class _MessengerScreenState extends State<MessengerScreen> {
             ],
           ),
           const SizedBox(height: 10),
-          ...List.generate(items.length, (index) {
+          ...xbOrderedTodoIndices(assignees, items.length, selfId).map((index) {
             final item = items[index];
             final itemText =
                 (item is Map ? item['text'] : item.toString()) ?? '';
             final isCompleted = completionStatus[index.toString()] == true;
+            final assignee = xbTodoAssignee(assignees, index);
+            final canCheck = assignee == null || assignee.toString() == selfId;
+            final display = assignee == null ? itemText : '$itemText\n${xbTodoLabel(item, assignee, selfId)}';
 
             return Padding(
               padding: const EdgeInsets.symmetric(vertical: 4.0),
               child: GestureDetector(
-                onTap: () {
-                  final nextVal = !isCompleted;
-                  _updateTodoLocalCompletion(todoMsgId, index, nextVal);
-                  // Send WebSocket update
-                  _webSocketService?.sendMessage({
-                    'type': 'todo_completion_update',
-                    'todo_message_id': todoMsgId,
-                    'item_index': index,
-                    'is_completed': nextVal,
-                  });
-                },
+                onTap: canCheck && todoMsgId.isNotEmpty ? () async {
+                  try {
+                    await updateXbTodo(_apiService.dio, todoMsgId, index, !isCompleted);
+                    if (mounted) _updateTodoLocalCompletion(todoMsgId, index, !isCompleted);
+                  } catch (_) {
+                    if (mounted) CustomToast.show(context, 'Не удалось обновить пункт списка.', type: ToastType.error);
+                  }
+                } : null,
                 behavior: HitTestBehavior.opaque,
                 child: Row(
                   children: [
@@ -14192,7 +13623,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
                     const SizedBox(width: 10),
                     Expanded(
                       child: Text(
-                        itemText,
+                        display,
                         style: TextStyle(
                           color: isCompleted
                               ? foreground.withValues(alpha: 0.55)
@@ -14547,7 +13978,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
           itemType == 'voice_message' ||
           itemType == 'video_message' ||
           itemType == 'audio' ||
-          _isAudioFile(map)) {
+          isAudioAttachment(map)) {
         return;
       }
 
@@ -14791,6 +14222,11 @@ class _MessengerScreenState extends State<MessengerScreen> {
             : decryptedText.trim();
         map['msg_created_at'] = msg['created_at'];
         map['author_name'] = authorName;
+        if (!isChannel) {
+          map['author_person'] = authorProfile?['name_emojis'] != null
+              ? authorProfile
+              : xbMessagePerson(msg);
+        }
         if ((map['file_id'] == null || map['file_id'] == '') &&
             attachedFileId != null) {
           map['file_id'] = attachedFileId;
@@ -15241,8 +14677,10 @@ class _MessengerScreenState extends State<MessengerScreen> {
                               ),
                               SizedBox(height: 8 * scale),
                             ],
-                            Text(
+                            XbDisplayName(
                               authorName,
+                              dio: _apiService.dio,
+                              person: currentItem['author_person'] is Map ? currentItem['author_person'] as Map : null,
                               style: TextStyle(
                                 color: Colors.white,
                                 fontSize: 14 * scale,
@@ -15821,39 +15259,6 @@ class _MessengerScreenState extends State<MessengerScreen> {
     );
   }
 
-  bool _isAudioFile(Map<String, dynamic> payload) {
-    final type = payload['type']?.toString().toLowerCase() ?? '';
-    if (type == 'audio') return true;
-    final fileName =
-        (payload['file_name'] ??
-                payload['attached_file_name'] ??
-                payload['name'] ??
-                '')
-            .toString()
-            .toLowerCase();
-    final mimeType =
-        (payload['mime_type'] ?? payload['attached_file_type'] ?? '')
-            .toString()
-            .toLowerCase();
-    const audioExtensions = [
-      '.mp3',
-      '.wav',
-      '.ogg',
-      '.m4a',
-      '.flac',
-      '.aac',
-      '.opus',
-      '.wma',
-    ];
-    if (audioExtensions.any((ext) => fileName.endsWith(ext))) return true;
-    if (mimeType.contains('audio/') ||
-        mimeType.contains('audio') ||
-        mimeType.contains('mp3') ||
-        mimeType.contains('mpeg'))
-      return true;
-    return false;
-  }
-
   String _formatVotesCountText(int count) {
     if (count % 10 == 1 && count % 100 != 11) {
       return (AppLocalizations.of(context)?.golos_6b94 ?? 'Fallback');
@@ -16124,7 +15529,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
     }
   }
 
-  Future<void> _sendCustomMessage(String text) async {
+  Future<void> _sendCustomMessage(String text, {Map<String, dynamic>? todoConfig}) async {
     if (_selectedChat == null) return;
 
     if (_isSlowModeActive) {
@@ -16246,7 +15651,8 @@ class _MessengerScreenState extends State<MessengerScreen> {
           'type': 'todo_list_message',
           'encrypted_content': encryptedText,
           'encrypted_title': encryptedTitle,
-          'title': title,
+          if (todoConfig == null) 'title': title,
+          if (todoConfig != null) 'todo_config': todoConfig,
           'chat_id': chatId,
         });
       } else if (parsedJson != null && parsedJson['type'] == 'poll') {
@@ -16294,6 +15700,10 @@ class _MessengerScreenState extends State<MessengerScreen> {
 
     if (!sentViaWs) {
       _sentPlaintexts.remove(encryptedText);
+      if (todoConfig != null) {
+        if (mounted) CustomToast.show(context, 'Не удалось отправить задачи с исполнителями.', type: ToastType.error);
+        return;
+      }
       final res = await _apiService.sendMessage(chatId, encryptedText);
       if (res.success && res.data != null) {
         final newMsg = res.data!;
@@ -16877,330 +16287,44 @@ class _MessengerScreenState extends State<MessengerScreen> {
     });
   }
 
-  void _showTodoSendDialog() {
-    final l10n = AppLocalizations.of(context);
-    final titleController = TextEditingController();
-    final List<TextEditingController> itemsControllers = [
-      TextEditingController(),
-    ];
-
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final scaleProvider = Provider.of<ScaleProvider>(context, listen: false);
-    final scale = scaleProvider.scale;
-    final activeBrandColor = const Color(0xFF2563EB);
-
-    showGeneralDialog(
+  void _openMessageEmojiPanel(bool isDark) {
+    final scope = _draftPreviewScope;
+    showEmojiPickerPanel(
       context: context,
-      barrierLabel: "TodoDialog",
-      barrierDismissible: true,
-      barrierColor: isDark
-          ? Colors.black.withOpacity(0.85)
-          : Colors.black.withOpacity(0.3),
-      transitionDuration: const Duration(milliseconds: 200),
-      transitionBuilder: (context, anim1, anim2, child) {
-        return FadeTransition(
-          opacity: anim1,
-          child: ScaleTransition(
-            scale: Tween<double>(
-              begin: 0.98,
-              end: 1.0,
-            ).animate(CurvedAnimation(parent: anim1, curve: Curves.easeOut)),
-            child: child,
-          ),
-        );
-      },
-      pageBuilder: (context, anim1, anim2) {
-        return StatefulBuilder(
-          builder: (context, setModalState) {
-            final screenSize = MediaQuery.of(context).size;
-            final bgColor =
-                context.xnxColor("surface") ??
-                (isDark ? const Color(0xFF0C0C0C) : Colors.white);
-            final borderColor =
-                context.xnxColor("border") ??
-                (isDark ? const Color(0xFF1E1E1E) : const Color(0xFFEBEBEB));
-
-            return Material(
-              type: MaterialType.transparency,
-              child: Center(
-                child: Container(
-                  width: 380 * scale,
-                  constraints: BoxConstraints(
-                    maxHeight: screenSize.height * 0.8,
-                  ),
-                  margin: EdgeInsets.all(20 * scale),
-                  decoration: BoxDecoration(
-                    color: bgColor,
-                    borderRadius: BorderRadius.circular(12 * scale),
-                    border: Border.all(color: borderColor, width: 1),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withOpacity(isDark ? 0.6 : 0.06),
-                        blurRadius: 24 * scale,
-                        offset: Offset(0, 8 * scale),
-                      ),
-                    ],
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      // Header
-                      Padding(
-                        padding: EdgeInsets.fromLTRB(
-                          20 * scale,
-                          20 * scale,
-                          20 * scale,
-                          12 * scale,
-                        ),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text(
-                              l10n?.createTodo ?? 'СОЗДАТЬ TO-DO',
-                              style: TextStyle(
-                                fontSize: 10 * scale,
-                                fontWeight: FontWeight.w600,
-                                letterSpacing: 1.5 * scale,
-                                color:
-                                    context.xnxColor("text-muted") ??
-                                    (isDark ? Colors.white38 : Colors.black38),
-                                fontFamily: null,
-                              ),
-                            ),
-                            GestureDetector(
-                              onTap: () => Navigator.of(context).pop(),
-                              child: MouseRegion(
-                                cursor: SystemMouseCursors.click,
-                                child: Icon(
-                                  Icons.close_rounded,
-                                  size: 16 * scale,
-                                  color: isDark
-                                      ? Colors.white38
-                                      : Colors.black38,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-
-                      Flexible(
-                        child: SingleChildScrollView(
-                          padding: EdgeInsets.symmetric(horizontal: 20 * scale),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              SizedBox(height: 12),
-                              TextField(
-                                controller: titleController,
-                                style: TextStyle(fontSize: 14 * scale),
-                                decoration: InputDecoration(
-                                  labelText:
-                                      l10n?.listName ?? 'Название списка',
-                                  labelStyle: TextStyle(fontSize: 12 * scale),
-                                  border: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(
-                                      8 * scale,
-                                    ),
-                                    borderSide: BorderSide(color: borderColor),
-                                  ),
-                                  focusedBorder: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(
-                                      8 * scale,
-                                    ),
-                                    borderSide: BorderSide(
-                                      color: activeBrandColor,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(height: 16),
-                              Text(
-                                l10n?.todoItems ?? 'Пункты',
-                                style: TextStyle(
-                                  fontSize: 12 * scale,
-                                  fontWeight: FontWeight.w600,
-                                  color:
-                                      context.xnxColor("text-muted") ??
-                                      (isDark
-                                          ? Colors.white54
-                                          : Colors.black54),
-                                ),
-                              ),
-                              const SizedBox(height: 8),
-                              ...itemsControllers.asMap().entries.map((e) {
-                                final i = e.key;
-                                final controller = e.value;
-                                return Padding(
-                                  padding: EdgeInsets.only(bottom: 8 * scale),
-                                  child: Row(
-                                    children: [
-                                      Expanded(
-                                        child: TextField(
-                                          controller: controller,
-                                          style: TextStyle(
-                                            fontSize: 14 * scale,
-                                          ),
-                                          decoration: InputDecoration(
-                                            hintText:
-                                                '${l10n?.itemHintPrefix ?? "Пункт"} ${i + 1}',
-                                            contentPadding:
-                                                EdgeInsets.symmetric(
-                                                  horizontal: 12 * scale,
-                                                  vertical: 10 * scale,
-                                                ),
-                                            border: OutlineInputBorder(
-                                              borderRadius:
-                                                  BorderRadius.circular(
-                                                    8 * scale,
-                                                  ),
-                                              borderSide: BorderSide(
-                                                color: borderColor,
-                                              ),
-                                            ),
-                                            focusedBorder: OutlineInputBorder(
-                                              borderRadius:
-                                                  BorderRadius.circular(
-                                                    8 * scale,
-                                                  ),
-                                              borderSide: BorderSide(
-                                                color: activeBrandColor,
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                      if (itemsControllers.length > 1) ...[
-                                        const SizedBox(width: 8),
-                                        IconButton(
-                                          icon: const Icon(Icons.close),
-                                          iconSize: 18 * scale,
-                                          color: isDark
-                                              ? Colors.white38
-                                              : Colors.black38,
-                                          onPressed: () {
-                                            setModalState(() {
-                                              itemsControllers.removeAt(i);
-                                            });
-                                          },
-                                        ),
-                                      ],
-                                    ],
-                                  ),
-                                );
-                              }).toList(),
-                              const SizedBox(height: 8),
-                              TextButton.icon(
-                                onPressed: () {
-                                  setModalState(() {
-                                    itemsControllers.add(
-                                      TextEditingController(),
-                                    );
-                                  });
-                                },
-                                icon: Icon(Icons.add, size: 18 * scale),
-                                label: Text(
-                                  l10n?.addTodoItem ?? '+ Добавить пункт',
-                                  style: TextStyle(fontSize: 13 * scale),
-                                ),
-                                style: TextButton.styleFrom(
-                                  foregroundColor: activeBrandColor,
-                                  padding: EdgeInsets.symmetric(
-                                    vertical: 8 * scale,
-                                    horizontal: 12 * scale,
-                                  ),
-                                ),
-                              ),
-                              SizedBox(height: 20),
-                            ],
-                          ),
-                        ),
-                      ),
-
-                      // Footer Actions
-                      Container(
-                        padding: EdgeInsets.all(20 * scale),
-                        decoration: BoxDecoration(
-                          border: Border(top: BorderSide(color: borderColor)),
-                        ),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.end,
-                          children: [
-                            TextButton(
-                              onPressed: () => Navigator.pop(context),
-                              style: TextButton.styleFrom(
-                                foregroundColor:
-                                    context.xnxColor("text-secondary") ??
-                                    (isDark ? Colors.white70 : Colors.black87),
-                                padding: EdgeInsets.symmetric(
-                                  horizontal: 16 * scale,
-                                  vertical: 12 * scale,
-                                ),
-                              ),
-                              child: Text(
-                                (AppLocalizations.of(context)?.otmena_987b ??
-                                    'Fallback'),
-                                style: TextStyle(fontSize: 13 * scale),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            ElevatedButton(
-                              onPressed: () {
-                                final title = titleController.text.trim();
-                                final lines = itemsControllers
-                                    .map((c) => c.text.trim())
-                                    .where((l) => l.isNotEmpty)
-                                    .toList();
-                                if (title.isEmpty || lines.isEmpty) return;
-
-                                Navigator.pop(context);
-                                final itemsList = lines
-                                    .map((l) => {'text': l, 'completed': false})
-                                    .toList();
-                                final payload = jsonEncode({
-                                  'type': 'todo_list',
-                                  'title': title,
-                                  'items': itemsList,
-                                  'is_native': true,
-                                });
-                                _sendCustomMessage(payload);
-                              },
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: activeBrandColor,
-                                foregroundColor: Colors.white,
-                                elevation: 0,
-                                padding: EdgeInsets.symmetric(
-                                  horizontal: 20 * scale,
-                                  vertical: 12 * scale,
-                                ),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(
-                                    8 * scale,
-                                  ),
-                                ),
-                              ),
-                              child: Text(
-                                (AppLocalizations.of(context)?.sozdat_b059 ??
-                                    'Fallback'),
-                                style: TextStyle(
-                                  fontSize: 13 * scale,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            );
-          },
-        );
-      },
+      anchorKey: _emojiButtonKey,
+      controller: _messageController,
+      focusNode: _messageFocusNode,
+      isDark: isDark,
+      xbDio: FeatureFlags.xbSubscriptionEnabled ? _apiService.dio : null,
+      isCurrent: () => mounted && _draftPreviewScope == scope,
     );
+  }
+
+  Future<void> _openXbMarkdownComposer() async {
+    if (_selectedChat == null) return;
+    final scope = _draftPreviewScope;
+    final original = _messageController.text;
+    final result = await showXbMarkdownComposer(context, _apiService.dio, original);
+    if (!mounted || result == null || _draftPreviewScope != scope ||
+        _messageController.text != original) return;
+    _messageController.value = TextEditingValue(
+      text: result.text,
+      selection: TextSelection.collapsed(offset: result.text.length),
+    );
+    if (result.send) {
+      await _sendMessage();
+    } else {
+      _messageFocusNode.requestFocus();
+    }
+  }
+
+  Future<void> _showTodoSendDialog() async {
+    final chatId = (_selectedChat?['chat_id'] ?? _selectedChat?['id'])?.toString();
+    if (chatId == null) return;
+    final draft = await showXbTodoComposer(context, _apiService.dio, chatId);
+    if (draft == null || !mounted ||
+        (_selectedChat?['chat_id'] ?? _selectedChat?['id'])?.toString() != chatId) return;
+    await _sendCustomMessage(jsonEncode(xbTodoPayload(draft)), todoConfig: xbTodoConfig(draft.items));
   }
 
   void _showPollSendDialog() {

@@ -630,7 +630,7 @@ class CryptoService {
   }
 
   /// Clear keys from memory and local storage
-  Future<void> clearKeys() async {
+  Future<void> clearKeys({bool keepStoredKeys = false}) async {
     _x25519KeyPair = null;
     _ed25519KeyPair = null;
     _x25519PrivateBytes = null;
@@ -639,6 +639,7 @@ class CryptoService {
     _sharedSecretCache.clear();
     _chatKeyCache.clear();
 
+    if (keepStoredKeys) return;
     final session = await _secureStorage.readActiveSession();
     if (session != null) {
       await _secureStorage.writeActiveSession(

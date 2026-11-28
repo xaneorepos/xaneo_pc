@@ -159,7 +159,10 @@ class _NotificationLoginDialogState extends State<NotificationLoginDialog> {
         }
         final profile = await _api.getProfile();
         if (profile.success && profile.data != null) {
-          await AccountService().saveCurrentAccount(profile.data!);
+          await AccountService().saveCurrentAccount(
+            profile.data!,
+            deviceGrant: response.data?['device_grant']?.toString(),
+          );
         }
         if (mounted) Navigator.of(context).pop(true);
       } catch (error) {

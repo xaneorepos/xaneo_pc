@@ -20,9 +20,11 @@ class CustomContextMenuItem {
 class CustomContextMenu {
   static void show({
     required BuildContext context,
-    required Offset position,
+    Offset? position,
+    Rect? anchor,
     required List<CustomContextMenuItem> items,
   }) {
+    assert((position == null) != (anchor == null));
     if (items.isEmpty) return;
 
     final isDark = Theme.of(context).brightness == Brightness.dark;
@@ -38,13 +40,28 @@ class CustomContextMenu {
       pageBuilder: (context, animation, secondaryAnimation) {
         final screenSize = MediaQuery.of(context).size;
         final menuWidth = 200.0 * scale;
+        final menu = Material(
+          color: Colors.transparent,
+          child: _CustomContextMenuWidget(
+            items: items,
+            isDark: isDark,
+            scale: scale,
+          ),
+        );
+        if (anchor != null) {
+          return CustomSingleChildLayout(
+            delegate: _AnchoredContextMenuLayout(anchor),
+            child: SingleChildScrollView(child: menu),
+          );
+        }
         final estimatedHeight = (items.fold<double>(8, (height, item) {
           final hasSubtitle = item.subtitle?.trim().isNotEmpty ?? false;
           return height + (hasSubtitle ? 64 : 44);
         })) * scale;
 
-        double left = position.dx;
-        double top = position.dy;
+        final menuPosition = position!;
+        double left = menuPosition.dx;
+        double top = menuPosition.dy;
 
         // Keep inside screen boundaries
         if (left + menuWidth > screenSize.width) {
@@ -61,14 +78,7 @@ class CustomContextMenu {
             Positioned(
               left: left,
               top: top,
-              child: Material(
-                color: Colors.transparent,
-                child: _CustomContextMenuWidget(
-                  items: items,
-                  isDark: isDark,
-                  scale: scale,
-                ),
-              ),
+              child: menu,
             ),
           ],
         );
@@ -90,6 +100,41 @@ class CustomContextMenu {
       },
     );
   }
+}
+
+class _AnchoredContextMenuLayout extends SingleChildLayoutDelegate {
+  const _AnchoredContextMenuLayout(this.anchor);
+
+  final Rect anchor;
+  static const _margin = 16.0;
+  static const _gap = 6.0;
+
+  @override
+  BoxConstraints getConstraintsForChild(BoxConstraints constraints) =>
+      BoxConstraints(
+        maxWidth: (constraints.maxWidth - _margin * 2).clamp(0.0, double.infinity),
+        maxHeight: (constraints.maxHeight - _margin * 2).clamp(0.0, double.infinity),
+      );
+
+  @override
+  Offset getPositionForChild(Size size, Size childSize) {
+    final above = anchor.top - _gap - childSize.height;
+    final below = anchor.bottom + _gap;
+    final fitsAbove = above >= _margin;
+    final fitsBelow = below + childSize.height <= size.height - _margin;
+    final preferredTop = fitsAbove || !fitsBelow ? above : below;
+    final rightmost = size.width - childSize.width - _margin;
+    final lowest = size.height - childSize.height - _margin;
+    return Offset(
+      (anchor.center.dx - childSize.width / 2)
+          .clamp(_margin, rightmost < _margin ? _margin : rightmost),
+      preferredTop.clamp(_margin, lowest < _margin ? _margin : lowest),
+    );
+  }
+
+  @override
+  bool shouldRelayout(_AnchoredContextMenuLayout oldDelegate) =>
+      anchor != oldDelegate.anchor;
 }
 
 class _CustomContextMenuWidget extends StatelessWidget {

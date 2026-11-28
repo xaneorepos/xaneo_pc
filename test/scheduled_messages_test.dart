@@ -462,7 +462,7 @@ void main() {
                   context,
                   api: api,
                   chatId: 'personal_1_2',
-                  seal: (text) async => {
+                  seal: (text, _) async => {
                     'encrypted_text': 'ENC:$text',
                     'signature': '',
                   },

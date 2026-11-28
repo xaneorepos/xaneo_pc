@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import '../l10n/appearance_strings.dart';
+import 'custom_toast.dart';
 
 /// Import and reset controls shared by the native appearance settings.
 class XnxImportTile extends StatelessWidget {
@@ -40,14 +41,18 @@ class XnxImportTile extends StatelessWidget {
       if (bytes.length > 65536) throw FormatException(strings.get('tooLarge'));
       await onImport(utf8.decode(bytes));
       if (context.mounted) {
-        ScaffoldMessenger.of(
+        CustomToast.show(
           context,
-        ).showSnackBar(SnackBar(content: Text(strings.get('importSuccess'))));
+          strings.get('importSuccess'),
+          type: ToastType.success,
+        );
       }
     } catch (error) {
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(strings.get('importError', error))),
+        CustomToast.show(
+          context,
+          strings.get('importError', error),
+          type: ToastType.error,
         );
       }
     }

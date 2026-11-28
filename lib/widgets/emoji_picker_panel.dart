@@ -1,11 +1,13 @@
 import 'dart:convert';
 import 'dart:math' as math;
 
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../l10n/emoji_picker_localizations.dart';
+import 'xb_reaction_picker.dart';
 
 const _recentEmojiKey = 'xaneo_recent_message_emojis';
 const _accentColor = Color(0xFF6366F1);
@@ -68,6 +70,8 @@ Future<void> showEmojiPickerPanel({
   required TextEditingController controller,
   required FocusNode focusNode,
   required bool isDark,
+  Dio? xbDio,
+  bool Function()? isCurrent,
 }) async {
   if (_emojiPickerVisible) return;
   _emojiPickerVisible = true;
@@ -78,14 +82,15 @@ Future<void> showEmojiPickerPanel({
   var insertionSelection = controller.selection;
 
   void insertEmoji(String emoji) {
+    if (!context.mounted || isCurrent?.call() == false) return;
     final value = controller.value;
     final selection = value.selection.isValid
         ? value.selection
         : insertionSelection.isValid
         ? insertionSelection
         : TextSelection.collapsed(offset: value.text.length);
-    final start = math.max(0, selection.start);
-    final end = math.max(start, selection.end);
+    final start = selection.start.clamp(0, value.text.length);
+    final end = selection.end.clamp(start, value.text.length);
     final newText = value.text.replaceRange(start, end, emoji);
     insertionSelection = TextSelection.collapsed(offset: start + emoji.length);
     controller.value = value.copyWith(
@@ -151,6 +156,7 @@ Future<void> showEmojiPickerPanel({
                 isDark: isDark,
                 onEmojiSelected: insertEmoji,
                 onClose: () => Navigator.of(dialogContext).pop(),
+                xbDio: xbDio,
               ),
             ),
           ],
@@ -159,7 +165,7 @@ Future<void> showEmojiPickerPanel({
     );
   } finally {
     _emojiPickerVisible = false;
-    if (context.mounted) {
+    if (context.mounted && isCurrent?.call() != false) {
       focusNode.requestFocus();
       controller.selection = insertionSelection.isValid
           ? insertionSelection
@@ -173,11 +179,13 @@ class _EmojiPickerPanel extends StatefulWidget {
     required this.isDark,
     required this.onEmojiSelected,
     required this.onClose,
+    this.xbDio,
   });
 
   final bool isDark;
   final ValueChanged<String> onEmojiSelected;
   final VoidCallback onClose;
+  final Dio? xbDio;
 
   @override
   State<_EmojiPickerPanel> createState() => _EmojiPickerPanelState();
@@ -191,6 +199,7 @@ class _EmojiPickerPanelState extends State<_EmojiPickerPanel> {
   List<String> _recent = const [];
   String _category = 'recent';
   String _query = '';
+  bool _showXb = false;
   _EmojiItem? _preview;
   bool _loading = true;
 
@@ -336,6 +345,32 @@ class _EmojiPickerPanelState extends State<_EmojiPickerPanel> {
               ),
             ),
             Divider(height: 1, color: border),
+            if (widget.xbDio != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+                child: SegmentedButton<bool>(
+                  showSelectedIcon: false,
+                  segments: [
+                    ButtonSegment(
+                      value: false,
+                      label: Text(strings.text('messenger.emoji.title')),
+                    ),
+                    const ButtonSegment(
+                      value: true,
+                      label: Text('XB'),
+                      icon: Icon(Icons.auto_awesome_outlined, size: 16),
+                    ),
+                  ],
+                  selected: {_showXb},
+                  onSelectionChanged: (selection) {
+                    _searchController.clear();
+                    setState(() {
+                      _showXb = selection.single;
+                      _query = '';
+                    });
+                  },
+                ),
+              ),
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
               child: TextField(
@@ -346,11 +381,7 @@ class _EmojiPickerPanelState extends State<_EmojiPickerPanel> {
                   isDense: true,
                   hintText: strings.text('messenger.emoji.searchPlaceholder'),
                   hintStyle: TextStyle(color: muted),
-                  prefixIcon: Icon(
-                    Icons.search_rounded,
-                    color: muted,
-                    size: 19,
-                  ),
+                  prefixIcon: Icon(Icons.search_rounded, color: muted, size: 19),
                   suffixIcon: _query.isEmpty
                       ? null
                       : IconButton(
@@ -377,7 +408,7 @@ class _EmojiPickerPanelState extends State<_EmojiPickerPanel> {
                 ),
               ),
             ),
-            SizedBox(
+            if (!_showXb) SizedBox(
               height: 43,
               child: ListView.builder(
                 scrollDirection: Axis.horizontal,
@@ -422,7 +453,17 @@ class _EmojiPickerPanelState extends State<_EmojiPickerPanel> {
             ),
             Divider(height: 1, color: border),
             Expanded(
-              child: _loading
+              child: _showXb && widget.xbDio != null
+                  ? XbEmojiLibrary(
+                      dio: widget.xbDio!,
+                      query: _query,
+                      onSelected: widget.onEmojiSelected,
+                      onScopeChanged: () {
+                        _searchController.clear();
+                        setState(() => _query = '');
+                      },
+                    )
+                  : _loading
                   ? const Center(
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
@@ -471,44 +512,46 @@ class _EmojiPickerPanelState extends State<_EmojiPickerPanel> {
                       },
                     ),
             ),
-            Divider(height: 1, color: border),
-            SizedBox(
-              height: 42,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 14),
-                child: Row(
-                  children: [
-                    Text(
-                      _preview?.emoji ??
-                          _categories
-                              .firstWhere((item) => item.id == _category)
-                              .icon,
-                      style: const TextStyle(fontSize: 23),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        strings.text(
-                          _categories
-                              .firstWhere(
-                                (item) =>
-                                    item.id ==
-                                    (_preview?.category ?? _category),
-                                orElse: () => _categories.firstWhere(
-                                  (item) => item.id == 'Symbols',
-                                ),
-                              )
-                              .label,
-                        ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(color: muted, fontSize: 12),
+            if (!_showXb) ...[
+              Divider(height: 1, color: border),
+              SizedBox(
+                height: 42,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  child: Row(
+                    children: [
+                      Text(
+                        _preview?.emoji ??
+                            _categories
+                                .firstWhere((item) => item.id == _category)
+                                .icon,
+                        style: const TextStyle(fontSize: 23),
                       ),
-                    ),
-                  ],
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          strings.text(
+                            _categories
+                                .firstWhere(
+                                  (item) =>
+                                      item.id ==
+                                      (_preview?.category ?? _category),
+                                  orElse: () => _categories.firstWhere(
+                                    (item) => item.id == 'Symbols',
+                                  ),
+                                )
+                                .label,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: muted, fontSize: 12),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
-            ),
+            ],
           ],
         ),
       ),

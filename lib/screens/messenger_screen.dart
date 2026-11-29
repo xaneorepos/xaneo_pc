@@ -1,3 +1,6 @@
+import '../models/channel_discussion_metadata.dart';
+import '../models/channel_settings_access.dart';
+import '../models/channel_posting_permission.dart';
 import '../config/feature_flags.dart';
 import '../widgets/public_avatar_image.dart';
 import '../widgets/xb_markdown_text.dart';
@@ -5,6 +8,10 @@ import '../widgets/xb_markdown_composer.dart';
 import '../widgets/xb_reaction_picker.dart';
 import '../widgets/xb_personalization.dart';
 import '../widgets/xb_todos.dart';
+import '../widgets/xb_poll_composer.dart';
+import '../widgets/xb_structured_cards.dart';
+import '../models/chat/poll_draft.dart';
+import '../l10n/structured_message_strings.dart';
 import 'dart:ui';
 import 'dart:io';
 import 'dart:async';
@@ -16,7 +23,8 @@ import 'package:dio/io.dart';
 import 'package:record/record.dart';
 import 'package:camera/camera.dart';
 import 'package:path_provider/path_provider.dart';
-import 'package:flutter/foundation.dart' show SynchronousFuture, compute;
+import 'package:flutter/foundation.dart'
+    show SynchronousFuture, compute, setEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/gestures.dart';
@@ -100,7 +108,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
   final Set<int> _requestedCommentSummaryIds = {};
   final Set<int> _pendingCommentSummaryIds = {};
   Timer? _commentSummaryTimer;
-  int? _commentSummaryChannelId;
+  ({int channelId, int groupId, DateTime? attachedAt})? _commentSummaryScope;
   Map<String, dynamic>? _chatBeforeComments;
   String? _draftBeforeComments;
   Map<String, dynamic>? _replyBeforeComments;
@@ -157,6 +165,9 @@ class _MessengerScreenState extends State<MessengerScreen> {
         ? xbPeerId(_selectedChat?['other_user']) : null;
     return _xbCustomChat?.$1 == id ? _xbCustomChat?.$2 : null;
   }
+
+  final _pendingTodoItems = <(String, int)>{};
+  bool _editingStructuredMessage = false;
   int? _myId;
   String? _myUsername;
   String? _apiAccessToken;
@@ -588,6 +599,13 @@ class _MessengerScreenState extends State<MessengerScreen> {
                   .map((c) => Map<String, dynamic>.from(c as Map))
                   .toList()
             : <Map<String, dynamic>>[];
+
+        for (final chat in [...chatList, ...archivedList]) {
+          if (chat['chat_type'] == 'channel') {
+            chat.remove('can_post');
+            chat['settings_access'] = const ChannelSettingsAccess().toJson();
+          }
+        }
 
         if (mounted && chatList.isNotEmpty) {
           setState(() {
@@ -1614,8 +1632,49 @@ class _MessengerScreenState extends State<MessengerScreen> {
     final type = data['type'] as String?;
 
     if (type == 'error' &&
+        data['code'] == 'channel_post_forbidden' &&
+        mounted &&
+        _isCurrentChat(activeChatId)) {
+      final pendingId = int.tryParse(data['client_message_id']?.toString() ?? '');
+      setState(() {
+        _selectedChat!['can_post'] = false;
+        if (pendingId != null && pendingId < 0) {
+          _messages.removeWhere((message) =>
+              message['is_pending'] == true && message['id'] == pendingId);
+          _decryptedMessages.remove(pendingId);
+          _messagesToAnimate.remove(pendingId);
+        }
+        for (final chat in [..._chats, ..._archivedChats]) {
+          if (!_areSameChat(chat['chat_id']?.toString(), activeChatId)) continue;
+          chat['can_post'] = false;
+          final last = chat['last_message'];
+          if (last is Map && last['is_pending'] == true && last['id'] == pendingId) {
+            chat['last_message'] = _messages.firstOrNull;
+          }
+        }
+      });
+      if (data['message'] is String) {
+        CustomToast.show(context, data['message'] as String, type: ToastType.error);
+      }
+      return;
+    }
+
+    if (type == 'error' &&
         const {'reaction_limit', 'xb_required', 'invalid_reaction', 'reaction_not_allowed'}.contains(data['code']) &&
         data['message'] is String && mounted) {
+      CustomToast.show(context, data['message'] as String, type: ToastType.error);
+      return;
+    }
+
+    if (type == 'error' &&
+        (data['code']?.toString().startsWith('todo_') == true ||
+            const {
+              'invalid_poll', 'invalid_options', 'invalid_option',
+              'invalid_mode', 'invalid_poll_settings', 'correct_answer_required',
+              'invalid_explanation',
+            }.contains(data['code'])) &&
+        data['message'] is String && mounted &&
+        _areSameChat(_selectedChat?['chat_id']?.toString(), activeChatId)) {
       CustomToast.show(context, data['message'] as String, type: ToastType.error);
       return;
     }
@@ -1657,7 +1716,6 @@ class _MessengerScreenState extends State<MessengerScreen> {
         ),
       );
       if (postId != null && channelId != null) {
-        _commentSummaries.remove(postId);
         _requestedCommentSummaryIds.remove(postId);
         _queueCommentSummary(postId);
       }
@@ -1785,9 +1843,16 @@ class _MessengerScreenState extends State<MessengerScreen> {
 
           _cacheAuthorProfileFromMsg(data);
 
-          if (mounted) {
+          if (mounted &&
+              _areSameChat(
+                _selectedChat?['chat_id']?.toString(),
+                activeChatId,
+              ) &&
+              _commentChannelId == null) {
             final isMyEcho = _isMessageFromMe(data);
-            final pendingIndex = isMyEcho
+            final pendingIndex =
+                isMyEcho &&
+                    !{'poll', 'todo_list'}.contains(data['message_type'])
                 ? _messages.indexWhere(
                     (m) =>
                         m['is_pending'] == true ||
@@ -1928,21 +1993,40 @@ class _MessengerScreenState extends State<MessengerScreen> {
           }
         }
       }
-    } else if (type == 'todo_completion_update') {
-      final todoMsgId = data['todo_message_id']?.toString();
-      final itemIndex = data['item_index'];
-      final isCompleted = data['is_completed'] as bool?;
-      if (todoMsgId != null && itemIndex != null && isCompleted != null) {
-        _updateTodoLocalCompletion(todoMsgId, itemIndex, isCompleted, assignees: data['todo_assignees']);
+    } else if (type == 'structured_message_updated') {
+      if (_areSameChat(_selectedChat?['chat_id']?.toString(), activeChatId)) {
+        await _applyStructuredEvent(data, activeChatId);
       }
+    } else if (type == 'todo_completion_update') {
+      if (!_areSameChat(_selectedChat?['chat_id']?.toString(), activeChatId)) {
+        return;
+      }
+      final id = data['todo_message_id']?.toString();
+      final msg = id == null ? null : _findStructuredMessage(uuid: id);
+      if (msg != null) setState(() => _applyTodoState(msg, data));
     } else if (type == 'poll_vote_update' || type == 'poll_vote') {
-      final pollMsgId = data['poll_message_id']?.toString();
-      final optionId = data['option_id']?.toString();
-      final removeVote = data['remove_vote'] == true;
-      final userId =
-          data['user_id']?.toString() ?? data['sender_id']?.toString();
-      if (pollMsgId != null && optionId != null) {
-        _updatePollLocalVote(pollMsgId, optionId, removeVote, userId ?? '');
+      if (!_areSameChat(_selectedChat?['chat_id']?.toString(), activeChatId)) {
+        return;
+      }
+      final id = data['poll_message_id']?.toString();
+      final msg = id == null ? null : _findStructuredMessage(uuid: id);
+      if (msg != null) {
+        final state = xbTodoMap(data['poll_state']);
+        final ownVote =
+            data['is_own_vote'] == true ||
+            (data['is_own_vote'] == null &&
+                (data['user_id'] ?? data['sender_id'])?.toString() ==
+                    _myId?.toString());
+        if (state.isNotEmpty) {
+          setState(() => _applyPollState(msg, state, ownVote: ownVote));
+        } else if (data['option_id'] case final optionId?) {
+          _applyLegacyPollVote(
+            msg,
+            optionId.toString(),
+            data['remove_vote'] == true,
+            ownVote,
+          );
+        }
       }
     } else if (type == 'reaction_update') {
       final msgIdRaw = data['message_id'];
@@ -2557,7 +2641,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
     final chatType = _chatTypeForApi(chat);
     final canEditCommunity =
         (chatType == 'group' || chatType == 'channel') &&
-        _isChannelOwnerOrAdmin(chat);
+        _canOpenCommunitySettings(chat);
 
     CustomContextMenu.show(
       context: context,
@@ -2643,7 +2727,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
         'avatar_url': result['avatar_url'],
         'avatar_gradient': result['avatar_gradient'],
         'group_calls_enabled': result['group_calls_enabled'],
-        'discussion_group_id': result['discussion_group_id'],
+        ...channelDiscussionMetadata(result),
         'discussion_group_name': result['discussion_group_name'],
       });
       if (_selectedChat?['chat_id'] == chatId) _selectedChat = chat;
@@ -3168,19 +3252,23 @@ class _MessengerScreenState extends State<MessengerScreen> {
             resChannel.success &&
             resChannel.data != null &&
             _isCurrentChat(chatId)) {
-          final detailData = resChannel.data!['channel'] is Map
-              ? resChannel.data!['channel'] as Map<String, dynamic>
-              : resChannel.data!;
+          final detailData = Map<String, dynamic>.from(
+            resChannel.data!['channel'] is Map
+                ? resChannel.data!['channel'] as Map
+                : resChannel.data!,
+          );
+          detailData['can_post'] = channelCanPostFromDetails(detailData);
+          detailData['settings_access'] = ChannelSettingsAccess.fromApi(detailData).toJson();
           setState(() {
             if (_selectedChat != null &&
                 _areSameChat(_selectedChat!['chat_id']?.toString(), chatId)) {
-              _selectedChat!.addAll(Map<String, dynamic>.from(detailData));
+              _selectedChat!.addAll(detailData);
             }
             final idx = _chats.indexWhere(
               (c) => _areSameChat(c['chat_id']?.toString(), chatId),
             );
             if (idx >= 0) {
-              _chats[idx].addAll(Map<String, dynamic>.from(detailData));
+              _chats[idx].addAll(detailData);
             }
           });
           _saveChatsToLocalCache();
@@ -3209,6 +3297,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
       await _decryptAllMessages(msgList, chatId, _selectedChat?['other_user']);
       if (mounted && _isCurrentChat(chatId)) {
         setState(() {
+          _applyChannelDiscussionBinding(res.data!);
           _messages = msgList.toList();
           _isMessagesLoading = false;
           _hasMoreMessages = rawList.length >= 20;
@@ -3288,6 +3377,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
       await _decryptAllMessages(msgList, chatId, _selectedChat?['other_user']);
       if (mounted && _isCurrentChat(chatId)) {
         setState(() {
+          _applyChannelDiscussionBinding(res.data!);
           _messages.addAll(msgList.toList());
           _isLoadingMore = false;
           _hasMoreMessages = rawList.length >= 20;
@@ -4061,6 +4151,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
   }
 
   Future<void> _scheduleDraft() async {
+    if (!_canUseComposer) return;
     final chatId = (_selectedChat?['chat_id'] ?? _selectedChat?['id'])
         ?.toString();
     if (chatId == null) return;
@@ -4131,6 +4222,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
   }
 
   Future<void> _sendMessage() async {
+    if (!_canUseComposer) return;
     if (_commentChannelId != null) {
       await _sendCommentMessage();
       return;
@@ -4288,6 +4380,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
     if (!mounted) return;
 
     final linkPreview = await linkPreviewFuture;
+    if (!mounted || !_isCurrentChat(chatId) || !_canUseComposer) return;
     _sentPlaintexts[encryptedText] = plaintextToEncrypt;
 
     final replySnapshot = _replyingToMessage == null
@@ -4308,12 +4401,14 @@ class _MessengerScreenState extends State<MessengerScreen> {
       });
     }
 
+    final tempId = -DateTime.now().microsecondsSinceEpoch;
     bool sentViaWs = false;
     if (_webSocketService != null && _webSocketService!.isConnected &&
         (_selectedChat?['chat_id'] ?? _selectedChat?['id'])?.toString() == chatId) {
       sentViaWs = _webSocketService!.sendMessage({
         'type': 'encrypted_message',
         'encrypted_text': encryptedText,
+        if (chatId.startsWith('channel_')) 'client_message_id': tempId.toString(),
         if (linkPreview != null) 'link_preview': linkPreview,
         // Все вложения несут полный descriptor в images, как mobile/web.
         // Для обычного файла дополнительно сохраняем file_id, чтобы бэк связал
@@ -4334,7 +4429,6 @@ class _MessengerScreenState extends State<MessengerScreen> {
               _messageController.text.trim().isNotEmpty;
         });
       }
-      final int tempId = -DateTime.now().millisecondsSinceEpoch;
       final tempMsg = {
         'id': tempId,
         'is_pending': true,
@@ -5375,6 +5469,19 @@ class _MessengerScreenState extends State<MessengerScreen> {
     }
   }
 
+  bool get _canUseComposer {
+    final chat = _selectedChat;
+    if (chat == null) return false;
+    final id = (chat['chat_id'] ?? chat['id'])?.toString() ?? '';
+    return !(chat['chat_type'] == 'channel' || id.startsWith('channel_')) ||
+        channelCanPost(chat);
+  }
+
+  bool _canOpenCommunitySettings(Map<String, dynamic> chat) =>
+      _chatTypeForApi(chat) == 'channel'
+          ? ChannelSettingsAccess.fromApi(chat).canOpen
+          : _isChannelOwnerOrAdmin(chat);
+
   bool _isChannelOwnerOrAdmin(Map<String, dynamic>? chat) {
     if (chat == null) return false;
     final isChannel = chat['chat_type'] == 'channel';
@@ -5634,8 +5741,10 @@ class _MessengerScreenState extends State<MessengerScreen> {
     } else if (type == 'channel') {
       final channelId = item['id'];
       final chatId = 'channel_$channelId';
-      final isSubscribed =
-          item['is_subscribed'] == true || _joinedChatIds.contains(chatId);
+      final subscription = item['is_subscribed'];
+      final isSubscribed = subscription is bool
+          ? subscription
+          : _joinedChatIds.contains(chatId);
       final channelChat = Map<String, dynamic>.from(item);
       channelChat['chat_id'] = chatId;
       channelChat['chat_type'] = 'channel';
@@ -6241,7 +6350,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
                           Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              if (_isChannelOwnerOrAdmin(chat)) ...[
+                              if (_canOpenCommunitySettings(chat)) ...[
                                 _buildCommunityInfoMenu(
                                   dialogContext: context,
                                   chat: chat,
@@ -8610,6 +8719,17 @@ class _MessengerScreenState extends State<MessengerScreen> {
                 ),
               ),
 
+              if (_commentChannelId == null &&
+                  chatType == 'channel' &&
+                  _canOpenCommunitySettings(_selectedChat!))
+                IconButton(
+                  icon: Icon(Icons.settings_outlined, size: 20 * scale),
+                  tooltip: CommunitySettingsLocalizations.of(context)
+                      .text('messenger.editChat.settingsChannel'),
+                  onPressed: () => _openCommunitySettings(_selectedChat!),
+                  color: context.xnxColor('text-secondary') ??
+                      (isDark ? Colors.white70 : Colors.black54),
+                ),
               // Action buttons: Call, Settings
               if (_commentChannelId == null && _canMakeCallInCurrentChat())
                 IconButton(
@@ -8747,8 +8867,6 @@ class _MessengerScreenState extends State<MessengerScreen> {
                               msg,
                             );
                             final discussion = _discussionTargetForMessage(msg);
-                            if (discussion != null)
-                              _queueCommentSummary(discussion.postId);
 
                             bool showDateDivider = false;
                             String? dateDividerText;
@@ -8793,9 +8911,9 @@ class _MessengerScreenState extends State<MessengerScreen> {
                                 commentFooter: discussion == null
                                     ? null
                                     : ChannelCommentFooter(
-                                        summary:
-                                            _commentSummaries[discussion
-                                                .postId],
+                                        summary: _summaryForPost(
+                                          discussion.postId, discussion.summary,
+                                        ),
                                         onOpen: () => _openChannelComments(
                                           discussion.channelId,
                                           discussion.postId,
@@ -8882,42 +9000,64 @@ class _MessengerScreenState extends State<MessengerScreen> {
     );
   }
 
-  ({int channelId, int postId})? _discussionTargetForMessage(
-    Map<String, dynamic> message,
-  ) {
-    final chatId = _selectedChat?['chat_id']?.toString() ?? '';
-    if (!chatId.startsWith('channel_') ||
-        _selectedChat?['discussion_group_id'] == null)
-      return null;
-    final channelId = int.tryParse(chatId.replaceFirst('channel_', ''));
-    final postId = int.tryParse(message['id']?.toString() ?? '');
-    final attachedAt = DateTime.tryParse(
-      _selectedChat?['discussion_group_attached_at']?.toString() ?? '',
-    );
-    final postedAt = DateTime.tryParse(message['created_at']?.toString() ?? '');
-    if (attachedAt != null &&
-        postedAt != null &&
-        postedAt.isBefore(attachedAt)) {
-      return null;
+  void _applyChannelDiscussionBinding(Map source) {
+    final chat = _selectedChat;
+    if (chat == null || chat['chat_type'] != 'channel') return;
+    final metadata = channelDiscussionMetadata(source);
+    if (metadata.isEmpty) return;
+    chat.addAll(metadata);
+    for (final row in [..._chats, ..._archivedChats]) {
+      if (_areSameChat(row['chat_id']?.toString(), chat['chat_id']?.toString())) {
+        row.addAll(metadata);
+      }
     }
-    if (channelId == null || postId == null || postId <= 0) return null;
-    return (channelId: channelId, postId: postId);
   }
 
-  void _queueCommentSummary(int postId) {
+  ({int channelId, int groupId, DateTime? attachedAt})? get _currentCommentScope {
     final chatId = _selectedChat?['chat_id']?.toString() ?? '';
-    if (!chatId.startsWith('channel_')) return;
+    if (!chatId.startsWith('channel_')) return null;
     final channelId = int.tryParse(chatId.replaceFirst('channel_', ''));
-    if (channelId == null) return;
-    if (_commentSummaryChannelId != channelId) {
-      _commentSummaryChannelId = channelId;
+    final binding = channelDiscussionBinding(_selectedChat);
+    final groupId = binding.groupId;
+    if (channelId == null || groupId == null) return null;
+    return (channelId: channelId, groupId: groupId, attachedAt: binding.attachedAt);
+  }
+
+  ({int channelId, int postId, Map<String, dynamic>? summary})?
+      _discussionTargetForMessage(Map<String, dynamic> message) {
+    final scope = _currentCommentScope;
+    final postId = int.tryParse(message['id']?.toString() ?? '');
+    if (scope == null || postId == null || postId <= 0) return null;
+    final metadata = xbTodoMap(xbTodoMap(message['message_data'])['channel_discussion']);
+    if (!channelPostSupportsComments(
+      groupId: scope.groupId,
+      attachedAt: scope.attachedAt,
+      postedAt: DateTime.tryParse(message['created_at']?.toString() ?? ''),
+      messageType: message['message_type']?.toString() ?? '',
+      metadata: metadata,
+    )) return null;
+    return (
+      channelId: scope.channelId,
+      postId: postId,
+      summary: metadata['group_id'] == scope.groupId ? metadata : null,
+    );
+  }
+
+  Map<String, dynamic>? _summaryForPost(
+    int postId, Map<String, dynamic>? initial,
+  ) => (_currentCommentScope == _commentSummaryScope
+      ? _commentSummaries[postId] : null) ?? initial;
+
+  void _queueCommentSummary(int postId) {
+    final scope = _currentCommentScope;
+    if (scope == null) return;
+    if (_commentSummaryScope != scope) {
+      _commentSummaryScope = scope;
       _commentSummaries.clear();
       _requestedCommentSummaryIds.clear();
       _pendingCommentSummaryIds.clear();
-      _commentSummaryTimer?.cancel();
     }
-    if (_requestedCommentSummaryIds.contains(postId)) return;
-    _requestedCommentSummaryIds.add(postId);
+    if (!_requestedCommentSummaryIds.add(postId)) return;
     _pendingCommentSummaryIds.add(postId);
     _commentSummaryTimer?.cancel();
     _commentSummaryTimer = Timer(
@@ -8927,27 +9067,20 @@ class _MessengerScreenState extends State<MessengerScreen> {
   }
 
   Future<void> _loadCommentSummaries() async {
-    final chatId = _selectedChat?['chat_id']?.toString() ?? '';
-    if (!chatId.startsWith('channel_') || _pendingCommentSummaryIds.isEmpty)
-      return;
-    final channelId = int.tryParse(chatId.replaceFirst('channel_', ''));
-    if (channelId == null) return;
+    final scope = _commentSummaryScope;
+    if (scope == null || scope != _currentCommentScope ||
+        _pendingCommentSummaryIds.isEmpty) return;
     final ids = _pendingCommentSummaryIds.take(100).toList();
     _pendingCommentSummaryIds.removeAll(ids);
-    final response = await _apiService.getChannelCommentSummaries(
-      channelId,
-      ids,
-    );
-    if (!mounted || _commentSummaryChannelId != channelId) return;
+    final response = await _apiService.getChannelCommentSummaries(scope.channelId, ids);
+    if (!mounted || scope != _currentCommentScope || scope != _commentSummaryScope) return;
     if (response.success && response.data != null) {
-      final summaries = Map<String, dynamic>.from(
-        response.data!['summaries'] as Map? ?? {},
-      );
+      final summaries = xbTodoMap(response.data!['summaries']);
       setState(() {
         for (final id in ids) {
-          _commentSummaries[id] = Map<String, dynamic>.from(
-            summaries['$id'] as Map? ?? {'count': 0, 'recent_commenters': []},
-          );
+          if (summaries['$id'] is Map) {
+            _commentSummaries[id] = xbTodoMap(summaries['$id']);
+          }
         }
       });
     } else {
@@ -8957,13 +9090,22 @@ class _MessengerScreenState extends State<MessengerScreen> {
   }
 
   Future<void> _openChannelComments(int channelId, int postId) async {
+    final scope = _currentCommentScope;
+    if (scope == null || scope.channelId != channelId) return;
     final response = await _apiService.getChannelPostComments(
       channelId,
       postId,
     );
-    if (!mounted || !response.success || response.data == null) return;
-    final groupId = int.tryParse(response.data!['group_id']?.toString() ?? '');
-    if (groupId == null) return;
+    if (!mounted ||
+        scope != _currentCommentScope ||
+        !response.success ||
+        response.data == null) {
+      return;
+    }
+    final groupId = scope.groupId;
+    if (int.tryParse(response.data!['group_id']?.toString() ?? '') != groupId) {
+      return;
+    }
     final previous = _selectedChat == null
         ? null
         : Map<String, dynamic>.from(_selectedChat!);
@@ -9011,7 +9153,6 @@ class _MessengerScreenState extends State<MessengerScreen> {
     _messageController.text = draft ?? '';
     if (mounted) setState(() => _replyingToMessage = reply);
     if (postId != null) {
-      _commentSummaries.remove(postId);
       _requestedCommentSummaryIds.remove(postId);
       _queueCommentSummary(postId);
     }
@@ -10157,12 +10298,18 @@ class _MessengerScreenState extends State<MessengerScreen> {
       return str.isNotEmpty && str != 'null' && str != 'None' && str != '0';
     }
 
+    final structured = _structuredType(msg) != null;
     final hasReply =
         _commentChannelId == null &&
-        (isReplyFieldValid(msg['reply_to_id']) ||
-            isReplyFieldValid(msg['reply_to_ref']) ||
-            isReplyFieldValid(msg['reply_to']) ||
-            isReplyFieldValid(msg['reply_text']));
+        (isReplyFieldValid(msg['reply_to']) ||
+            isReplyFieldValid(msg['reply_text']) ||
+            (!structured &&
+                (isReplyFieldValid(msg['reply_to_id']) ||
+                    isReplyFieldValid(msg['reply_to_ref']))) ||
+            // The serializer also uses reply_to_id for the structured record UUID.
+            (structured &&
+                int.tryParse(msg['reply_to_id']?.toString() ?? '') != null &&
+                isReplyFieldValid(msg['reply_to_id'])));
     final mediaItems = _getMediaItemsFromMsg(msg, customPayload);
     final documentItems = <Map<String, dynamic>>[];
     final audioItems = <Map<String, dynamic>>[];
@@ -11222,6 +11369,21 @@ class _MessengerScreenState extends State<MessengerScreen> {
               ],
             ),
           ),
+        if (_canEditStructuredMessage(msg))
+          PopupMenuItem<String>(
+            value: 'edit',
+            onTap: () => Future<void>.delayed(
+              Duration.zero,
+              () => _editStructuredMessage(msg),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.edit_outlined, size: 16 * scale),
+                SizedBox(width: 10 * scale),
+                Text(l10n.edit, style: TextStyle(fontSize: 14 * scale)),
+              ],
+            ),
+          ),
         PopupMenuItem<String>(
           value: 'forward',
           onTap: () => Future<void>.delayed(
@@ -12118,9 +12280,9 @@ class _MessengerScreenState extends State<MessengerScreen> {
       } else {
         return _buildMessageInput(isDark, scale);
       }
-    } else if (chatType == 'channel') {
-      final isOwnerOrAdmin = _isChannelOwnerOrAdmin(_selectedChat);
-      if (isOwnerOrAdmin) {
+    } else if (chatType == 'channel' ||
+        (_selectedChat!['chat_id']?.toString().startsWith('channel_') ?? false)) {
+      if (_canUseComposer) {
         return _buildMessageInput(isDark, scale);
       }
 
@@ -12133,21 +12295,51 @@ class _MessengerScreenState extends State<MessengerScreen> {
           color: const Color(0xFF2563EB),
           onPressed: () => _handleJoinChat(_selectedChat!),
         );
-      } else {
-        return _buildJoinSubscribeBar(
-          isDark: isDark,
-          scale: scale,
-          label: l10n?.unsubscribeChannel ?? 'Отписаться от канала',
-          icon: Icons.notifications_off_rounded,
-          color: isDark ? const Color(0xFF2A2A2A) : const Color(0xFFEFEFEF),
-          textColor: isDark ? Colors.redAccent : const Color(0xFFDC2626),
-          isDanger: true,
-          onPressed: () => _handleLeaveChat(_selectedChat!),
-        );
       }
+      return _buildChannelSubscribedBar(isDark, scale);
     }
 
     return _buildMessageInput(isDark, scale);
+  }
+
+  Widget _buildChannelSubscribedBar(bool isDark, double scale) {
+    final l10n = AppLocalizations.of(context);
+    final foreground = context.xnxColor('text-secondary') ??
+        (isDark ? Colors.white70 : Colors.black87);
+    return Center(
+      child: Container(
+        constraints: BoxConstraints(maxWidth: 600 * scale),
+        width: double.infinity,
+        margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        padding: EdgeInsets.symmetric(horizontal: 16 * scale, vertical: 4 * scale),
+        decoration: BoxDecoration(
+          color: context.xnxColor('surface') ??
+              (isDark ? const Color(0xFF2A2A2A) : const Color(0xFFEFEFEF)),
+          borderRadius: BorderRadius.circular(24 * scale),
+        ),
+        child: Row(
+          children: [
+            Icon(Icons.campaign_outlined, size: 19 * scale, color: foreground),
+            SizedBox(width: 8 * scale),
+            Expanded(
+              child: Text(
+                l10n?.vyPodpisany_5fb9 ?? 'You are subscribed',
+                style: TextStyle(color: foreground, fontSize: 14 * scale),
+              ),
+            ),
+            TextButton(
+              style: TextButton.styleFrom(
+                foregroundColor: isDark ? Colors.redAccent : const Color(0xFFDC2626),
+              ),
+              onPressed: _isJoiningOrLeavingChat
+                  ? null
+                  : () => _handleLeaveChat(_selectedChat!),
+              child: Text(l10n?.unsubscribeChannel ?? 'Unsubscribe from channel'),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Widget _buildJoinSubscribeBar({
@@ -13454,76 +13646,207 @@ class _MessengerScreenState extends State<MessengerScreen> {
     );
   }
 
-  void _updateTodoLocalCompletion(
-    String todoMsgId,
-    int itemIndex,
-    bool isCompleted, {Object? assignees}
-  ) {
-    setState(() {
-      for (var m in _messages) {
-        if (m['message_id']?.toString() == todoMsgId) {
-          final currentStatus = Map<String, dynamic>.from(
-            m['completion_status'] ?? {},
-          );
-          currentStatus[itemIndex.toString()] = isCompleted;
-          m['completion_status'] = currentStatus;
-          if (assignees is Map) m['todo_assignees'] = assignees;
-          break;
-        }
-      }
-    });
+  String? _structuredType(Map message) =>
+      switch (message['message_type'] ?? message['type']) {
+        'todo_list' || 'todo_list_message' => 'todo_list',
+        'poll' || 'poll_message' => 'poll',
+        _ => null,
+      };
+
+  String? _structuredId(Map message) =>
+      (message['message_id'] ?? message['reply_to_ref'])?.toString();
+
+  Map<String, dynamic>? _findStructuredMessage({String? id, String? uuid}) =>
+      _messages.whereType<Map<String, dynamic>>().where((message) {
+        return _structuredType(message) != null &&
+            ((id != null && message['id']?.toString() == id) ||
+                (uuid != null && _structuredId(message) == uuid));
+      }).firstOrNull;
+
+  Uri _structuredUrl(String path) =>
+      Uri.parse(_apiService.dio.options.baseUrl).resolve('/api/v1/$path');
+
+  Map<String, dynamic> _pollCounts(Map message) => xbTodoMap(
+    xbTodoMap(message['poll_state'])['votes_by_option'] ??
+        message['votes_by_option'],
+  );
+
+  Set<String> _pollSelection(Map message) => xbPollSelection(
+    xbTodoMap(message['poll_state'])['selected_options'] ??
+        message['user_votes'],
+  );
+
+  void _applyPollState(
+    Map<String, dynamic> message,
+    Map<String, dynamic> update, {
+    required bool ownVote,
+    bool selectionOnly = false,
+  }) {
+    final current = xbTodoMap(message['poll_state']);
+    final selection = update['selected_options'];
+    final state = {
+      ...current,
+      if (!selectionOnly)
+        for (final entry in update.entries)
+          if (entry.key != 'selected_options') entry.key: entry.value,
+      if (ownVote && selection is List) 'selected_options': selection,
+    };
+    if (state['is_anonymous'] != false) state.remove('recent_voters');
+    message['poll_state'] = state;
   }
 
-  void _updatePollLocalVote(
-    String pollMsgId,
+  void _applyLegacyPollVote(
+    Map<String, dynamic> message,
     String optionId,
-    bool removeVote,
-    String userId,
+    bool remove,
+    bool ownVote,
   ) {
-    setState(() {
-      for (var m in _messages) {
-        if (m['message_id']?.toString() == pollMsgId) {
-          final List<String> userVotes = List<String>.from(
-            m['user_votes'] ?? [],
-          );
-          final isCurrentUser = userId == _myId?.toString();
+    final counts = _pollCounts(message);
+    final selected = _pollSelection(message);
+    if (ownVote && selected.contains(optionId) == !remove) return;
+    if (ownVote) {
+      if (remove) {
+        selected.remove(optionId);
+      } else {
+        selected.add(optionId);
+      }
+    }
+    counts[optionId] = (xbPollCount(counts[optionId]) + (remove ? -1 : 1))
+        .clamp(0, 999999);
+    setState(
+      () => _applyPollState(message, {
+        'votes_by_option': counts,
+        'selected_options': selected.toList(),
+      }, ownVote: ownVote),
+    );
+  }
 
-          if (isCurrentUser) {
-            if (removeVote) {
-              if (!userVotes.contains(optionId)) {
-                // Vote already removed locally, skip duplicate increment/decrement
-                break;
-              }
-              userVotes.remove(optionId);
-            } else {
-              if (userVotes.contains(optionId)) {
-                // Vote already added locally, skip duplicate increment/decrement
-                break;
-              }
-              userVotes.add(optionId);
-            }
-            m['user_votes'] = userVotes;
-          }
+  Future<bool> _submitPollVote(
+    Map<String, dynamic> message,
+    String id,
+    Map<String, dynamic> ballot,
+  ) async {
+    final scope = _draftPreviewScope;
+    final originalContent =
+        message['encrypted_text'] ?? message['encrypted_content'];
+    final previousState = message['poll_state'];
+    final previousSelection = _pollSelection(message);
+    try {
+      final response = await _apiService.dio.postUri(
+        _structuredUrl('poll-vote/'),
+        data: {'poll_message_id': id, ...ballot},
+      );
+      final result = xbTodoMap(response.data);
+      final state = xbTodoMap(result['poll_state']);
+      if (result['success'] != true || state.isEmpty) {
+        throw StateError('Invalid vote response');
+      }
+      if (!mounted || scope != _draftPreviewScope) return false;
+      final current = _findStructuredMessage(uuid: id);
+      if (current == null ||
+          (current['encrypted_text'] ?? current['encrypted_content']) !=
+              originalContent) {
+        return false;
+      }
+      final receivedEvent = !identical(current['poll_state'], previousState);
+      // An own-vote WS event can arrive before the HTTP response. Keep newer
+      // counts and other voters' avatars when that happens.
+      final ownVote =
+          !receivedEvent ||
+          setEquals(_pollSelection(current), previousSelection);
+      setState(
+        () => _applyPollState(
+          current,
+          state,
+          ownVote: ownVote,
+          selectionOnly: receivedEvent,
+        ),
+      );
+      return true;
+    } catch (_) {
+      if (mounted && scope == _draftPreviewScope) {
+        CustomToast.show(
+          context,
+          structuredMessageText(context, 'poll.voteError'),
+          type: ToastType.error,
+        );
+      }
+      return false;
+    }
+  }
 
-          // Update votes_by_option
-          final votesByOption = Map<String, dynamic>.from(
-            m['votes_by_option'] ?? {},
-          );
-          final currentVotes = votesByOption[optionId] is num
-              ? (votesByOption[optionId] as num).toInt()
-              : (int.tryParse(votesByOption[optionId]?.toString() ?? '') ?? 0);
+  void _applyTodoState(Map<String, dynamic> message, Map update) {
+    if (update['completion_status'] is Map) {
+      message['completion_status'] = xbTodoMap(update['completion_status']);
+    } else if (update['item_index'] is int && update['is_completed'] is bool) {
+      message['completion_status'] = {
+        ...xbTodoMap(message['completion_status']),
+        update['item_index'].toString(): update['is_completed'],
+      };
+    }
+    if (update['todo_assignees'] is Map) {
+      message['todo_assignees'] = xbTodoMap(update['todo_assignees']);
+    }
+  }
 
-          if (removeVote) {
-            votesByOption[optionId] = (currentVotes - 1).clamp(0, 999999);
-          } else {
-            votesByOption[optionId] = currentVotes + 1;
-          }
-          m['votes_by_option'] = votesByOption;
-          break;
+  bool _todoDone(dynamic value) =>
+      value == true || (value is Map && value.values.contains(true));
+
+  Future<void> _toggleTodoItem(
+    Map<String, dynamic> message,
+    String id,
+    int index,
+    bool completed,
+  ) async {
+    final pending = (id, index);
+    if (_pendingTodoItems.contains(pending)) return;
+    final scope = _draftPreviewScope;
+    final originalContent =
+        message['encrypted_text'] ?? message['encrypted_content'];
+    final previousStatus = message['completion_status'];
+    setState(() => _pendingTodoItems.add(pending));
+    try {
+      final result = await updateXbTodo(_apiService.dio, id, index, completed);
+      if (!mounted || scope != _draftPreviewScope) return;
+      final current = _findStructuredMessage(uuid: id);
+      if (current == null ||
+          (current['encrypted_text'] ?? current['encrypted_content']) !=
+              originalContent) {
+        return;
+      }
+      if (identical(current['completion_status'], previousStatus)) {
+        setState(() => _applyTodoState(current, result));
+      } else {
+        final key = index.toString();
+        final status = xbTodoMap(current['completion_status']);
+        if (status[key] == xbTodoMap(previousStatus)[key]) {
+          // Another task changed while this request was in flight.
+          setState(() {
+            status[key] = xbTodoMap(result['completion_status'])[key];
+            current['completion_status'] = status;
+          });
         }
       }
-    });
+    } catch (error) {
+      if (!mounted || scope != _draftPreviewScope) return;
+      final code = error is DioException
+          ? xbTodoMap(error.response?.data)['code']
+          : null;
+      _showTodoActionError(
+        code == 'todo_assignee_only'
+            ? 'todoDelegation.assigneeOnly'
+            : 'todoDelegation.requestError',
+      );
+    } finally {
+      if (mounted) setState(() => _pendingTodoItems.remove(pending));
+    }
   }
+
+  void _showTodoActionError(String key) => CustomToast.show(
+    context,
+    structuredMessageText(context, key),
+    type: ToastType.error,
+  );
 
   Widget _buildTodoWidget(
     Map<String, dynamic> msg,
@@ -13531,117 +13854,93 @@ class _MessengerScreenState extends State<MessengerScreen> {
     double scale,
     Color foreground,
   ) {
-    final title =
-        payload['title']?.toString() ??
-        (AppLocalizations.of(context)?.spisokZadach_1852 ?? 'Fallback');
-    final items = payload['items'] as List? ?? [];
-    final todoMsgId = msg['message_id']?.toString() ?? '';
-
-    final completionStatus = xbTodoMap(msg['completion_status']);
+    final title = payload['title']?.toString() ?? '';
+    final items = payload['items'] is List
+        ? payload['items'] as List
+        : const [];
+    final id = _structuredId(msg);
+    final statuses = xbTodoMap(msg['completion_status']);
+    final hasServerAssignments =
+        msg['todo_assignees'] is Map ||
+        msg['todo_assignees'] is String && msg['todo_assignees'] != '';
     final assignees = xbTodoMap(msg['todo_assignees']);
     final selfId = _myId?.toString();
+    final groups = xbTodoGroups(assignees, items.length, selfId);
+    final grouped = groups.keys.any((id) => id != null);
+    final muted = foreground.withValues(alpha: .58);
 
-    return Container(
-      width: 260 * scale,
-      padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 2),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
-            children: [
-              Icon(
-                Icons.assignment_turned_in_rounded,
-                size: 18 * scale,
-                color: foreground,
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  title,
-                  style: TextStyle(
-                    color: foreground,
-                    fontSize: 15 * scale,
-                    fontWeight: FontWeight.w600,
-                  ),
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
+    return XbStructuredCard(
+      title: title.isEmpty
+          ? AppLocalizations.of(context)?.spisokZadach_1852 ?? 'To-do list'
+          : title,
+      icon: Icons.assignment_turned_in_rounded,
+      scale: scale,
+      foreground: foreground,
+      children: [
+        for (final group in groups.entries) ...[
+          if (grouped)
+            Padding(
+              padding: const EdgeInsets.only(top: 6, bottom: 2),
+              child: Text(
+                group.key == null
+                    ? structuredMessageText(context, 'todoDelegation.anyone')
+                    : xbTodoLabel(items[group.value.first], group.key!, selfId),
+                style: TextStyle(
+                  color: muted,
+                  fontSize: 11 * scale,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          ...xbOrderedTodoIndices(assignees, items.length, selfId).map((index) {
-            final item = items[index];
-            final itemText =
-                (item is Map ? item['text'] : item.toString()) ?? '';
-            final isCompleted = completionStatus[index.toString()] == true;
-            final assignee = xbTodoAssignee(assignees, index);
-            final canCheck = assignee == null || assignee.toString() == selfId;
-            final display = assignee == null ? itemText : '$itemText\n${xbTodoLabel(item, assignee, selfId)}';
-
-            return Padding(
-              padding: const EdgeInsets.symmetric(vertical: 4.0),
-              child: GestureDetector(
-                onTap: canCheck && todoMsgId.isNotEmpty ? () async {
-                  try {
-                    await updateXbTodo(_apiService.dio, todoMsgId, index, !isCompleted);
-                    if (mounted) _updateTodoLocalCompletion(todoMsgId, index, !isCompleted);
-                  } catch (_) {
-                    if (mounted) CustomToast.show(context, 'Не удалось обновить пункт списка.', type: ToastType.error);
-                  }
-                } : null,
-                behavior: HitTestBehavior.opaque,
-                child: Row(
-                  children: [
-                    AnimatedContainer(
-                      duration: const Duration(milliseconds: 200),
-                      width: 18 * scale,
-                      height: 18 * scale,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: isCompleted ? foreground : Colors.transparent,
-                        border: Border.all(
-                          color: isCompleted
-                              ? foreground
-                              : foreground.withValues(alpha: 0.6),
-                          width: 1.5,
-                        ),
-                      ),
-                      child: Center(
-                        child: Icon(
-                          Icons.check,
-                          color: isCompleted
-                              ? (foreground.computeLuminance() > 0.5
-                                    ? const Color(0xFF18181B)
-                                    : Colors.white)
-                              : Colors.transparent,
-                          size: 12 * scale,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        display,
-                        style: TextStyle(
-                          color: isCompleted
-                              ? foreground.withValues(alpha: 0.55)
-                              : foreground,
-                          fontSize: 13.5 * scale,
-                          decoration: isCompleted
-                              ? TextDecoration.lineThrough
-                              : null,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          }),
+            ),
+          for (final index in group.value)
+            _buildTodoRow(
+              msg,
+              id,
+              index,
+              items[index],
+              group.key,
+              _todoDone(statuses[index.toString()]),
+              hasServerAssignments,
+              scale,
+              foreground,
+              muted,
+            ),
         ],
-      ),
+      ],
+    );
+  }
+
+  Widget _buildTodoRow(
+    Map<String, dynamic> msg,
+    String? id,
+    int index,
+    dynamic item,
+    int? assignee,
+    bool completed,
+    bool hasServerAssignments,
+    double scale,
+    Color foreground,
+    Color muted,
+  ) {
+    final assignedElsewhere =
+        assignee != null && assignee.toString() != _myId?.toString();
+    final needsAssignmentState =
+        !hasServerAssignments && item is Map && item['assignee_id'] != null;
+    final canCheck = !assignedElsewhere && !needsAssignmentState;
+    final available =
+        canCheck && id != null && !_pendingTodoItems.contains((id, index));
+    return XbStructuredRow(
+      label: (item is Map ? item['text'] : item)?.toString() ?? '',
+      checked: completed,
+      completed: completed,
+      scale: scale,
+      foreground: canCheck ? foreground : muted,
+      onTap: available
+          ? () => _toggleTodoItem(msg, id, index, !completed)
+          : null,
+      onUnavailable: assignedElsewhere
+          ? () => _showTodoActionError('todoDelegation.assigneeOnly')
+          : null,
     );
   }
 
@@ -13651,211 +13950,273 @@ class _MessengerScreenState extends State<MessengerScreen> {
     double scale,
     Color foreground,
   ) {
-    final l10n = AppLocalizations.of(context);
-    final question = payload['question']?.toString() ?? (l10n?.poll ?? 'Опрос');
-    final options = payload['options'] as List? ?? [];
-    final isMultipleChoice = payload['is_multiple_choice'] == true;
-    final pollMsgId = msg['message_id']?.toString() ?? '';
+    final state = xbTodoMap(msg['poll_state']);
+    final id = _structuredId(msg);
+    return XbPollCard(
+      key: ValueKey(id ?? msg['id']),
+      poll: PollDraft.fromContent(payload, state: state),
+      state: state,
+      counts: _pollCounts(msg),
+      current: _pollSelection(msg),
+      content: msg['encrypted_text'] ?? msg['encrypted_content'],
+      scale: scale,
+      foreground: foreground,
+      buildAvatar: (voter, name, size) => _buildReactionUserAvatar(
+        voter['is_deleted'] == true ? null : voter['avatar_url']?.toString(),
+        null,
+        name,
+        size,
+        scale,
+        Theme.of(context).brightness == Brightness.dark,
+        userId: voter['is_deleted'] == true ? null : voter['id'],
+        username: voter['username']?.toString(),
+      ),
+      vote: id == null ? null : (ballot) => _submitPollVote(msg, id, ballot),
+    );
+  }
 
-    // Handle votes map
-    final votesByOption = msg['votes_by_option'] is Map
-        ? msg['votes_by_option'] as Map
-        : (msg['votes_by_option'] is String &&
-                  (msg['votes_by_option'] as String).isNotEmpty
-              ? jsonDecode(msg['votes_by_option'] as String) as Map
-              : {});
+  bool _canEditStructuredMessage(Map<String, dynamic> msg) =>
+      _commentChannelId == null &&
+      _structuredType(msg) != null &&
+      _structuredId(msg) != null &&
+      _isMessageFromMe(msg) &&
+      (int.tryParse(msg['id']?.toString() ?? '') ?? 0) > 0 &&
+      _messageAllowsUserActions(msg);
 
-    // Handle user votes
-    final List<String> userVotes = msg['user_votes'] is List
-        ? List<String>.from(msg['user_votes'] as List)
-        : (msg['user_votes'] is String &&
-                  (msg['user_votes'] as String).isNotEmpty
-              ? List<String>.from(
-                  jsonDecode(msg['user_votes'] as String) as List,
-                )
-              : []);
+  Future<Map<String, dynamic>> _getStructuredSnapshot(String id) async {
+    final response = await _apiService.dio.getUri(
+      _structuredUrl('structured-messages/$id/'),
+    );
+    return xbTodoMap(response.data);
+  }
 
-    // Calculate total votes
-    int totalVotes = 0;
-    votesByOption.values.forEach((v) {
-      if (v is num) {
-        totalVotes += v.toInt();
+  Future<void> _applyStructuredEvent(
+    Map<String, dynamic> event,
+    String chatId,
+  ) async {
+    final scope = _draftPreviewScope;
+    final id = event['message_id']?.toString();
+    if (id == null || !_areSameChat(event['chat_id']?.toString(), chatId)) {
+      return;
+    }
+    try {
+      final snapshot = event['message'] is Map
+          ? event
+          : await _getStructuredSnapshot(id);
+      if (mounted && scope == _draftPreviewScope) {
+        await _applyStructuredSnapshot(snapshot);
+      }
+    } catch (error) {
+      Logger.warning(
+        'MessengerScreen',
+        'Could not apply structured update: ${error.runtimeType}',
+      );
+    }
+  }
+
+  Future<void> _applyStructuredSnapshot(
+    Map<String, dynamic> snapshot, {
+    String? plaintext,
+  }) async {
+    final source = xbTodoMap(snapshot['message']);
+    final chatId = source['chat_id']?.toString();
+    final id = source['id']?.toString();
+    final uuid = _structuredId(source);
+    final version = DateTime.tryParse(snapshot['version']?.toString() ?? '');
+    final type = _structuredType(source);
+    if (chatId == null ||
+        id == null ||
+        version == null ||
+        type == null ||
+        !_areSameChat(chatId, _selectedChat?['chat_id']?.toString())) {
+      return;
+    }
+    final scope = _draftPreviewScope;
+    Map<String, dynamic>? currentMessage() {
+      if (!mounted || scope != _draftPreviewScope) return null;
+      final current = _findStructuredMessage(id: id, uuid: uuid);
+      if (current == null ||
+          _structuredType(current) != type ||
+          !_messageAllowsUserActions(current)) {
+        return null;
+      }
+      final cached = DateTime.tryParse(current['updated_at']?.toString() ?? '');
+      return cached == null || version.isAfter(cached) ? current : null;
+    }
+
+    if (currentMessage() == null) return;
+    final encrypted = (source['encrypted_text'] ?? source['encrypted_content'])
+        ?.toString();
+    if (encrypted == null) return;
+    final currentUser = _selectedChat?['other_user'] as Map<String, dynamic>?;
+    plaintext ??= await _decryptForChat(
+      encrypted,
+      chatId,
+      currentUser,
+      message: source,
+    );
+    final current = currentMessage();
+    final numericId = int.tryParse(current?['id']?.toString() ?? '');
+    if (current == null ||
+        numericId == null ||
+        _structuredType(xbTodoMap(plaintext)) != type) {
+      return;
+    }
+    setState(() {
+      _decryptedMessages[numericId] = plaintext!;
+      current['encrypted_text'] = encrypted;
+      current['updated_at'] = snapshot['version'];
+      if (type == 'todo_list') {
+        _applyTodoState(current, source);
       } else {
-        totalVotes += int.tryParse(v.toString()) ?? 0;
+        _applyPollState(
+          current,
+          xbTodoMap(source['poll_state']),
+          ownVote: true,
+        );
       }
     });
+  }
 
-    final hasVoted = userVotes.isNotEmpty;
+  Future<void> _editStructuredMessage(Map<String, dynamic> msg) async {
+    if (!mounted ||
+        _editingStructuredMessage ||
+        !_canEditStructuredMessage(msg)) {
+      return;
+    }
+    final id = msg['id'].toString();
+    final chatId = _selectedChat?['chat_id']?.toString();
+    if (chatId == null) return;
+    final scope = _draftPreviewScope;
+    final type = _structuredType(msg);
+    final otherUser = _selectedChat?['other_user'] as Map<String, dynamic>?;
+    final genericError = structuredMessageText(context, 'structuredEdit.error');
+    final conflict = structuredMessageText(context, 'structuredEdit.conflict');
+    final voted = structuredMessageText(context, 'structuredEdit.voted');
+    _editingStructuredMessage = true;
+    try {
+      final snapshot = await _getStructuredSnapshot(id);
+      final source = xbTodoMap(snapshot['message']);
+      final version = snapshot['version']?.toString();
+      final encrypted =
+          (source['encrypted_text'] ?? source['encrypted_content'])?.toString();
+      if (snapshot['can_edit'] != true ||
+          version == null ||
+          encrypted == null ||
+          source['id']?.toString() != id ||
+          _structuredType(source) != type ||
+          !_areSameChat(source['chat_id']?.toString(), chatId)) {
+        throw StateError('Invalid structured edit snapshot');
+      }
+      if (!mounted || scope != _draftPreviewScope) return;
+      final content = xbTodoMap(
+        await _decryptForChat(encrypted, chatId, otherUser, message: source),
+      );
+      if (_structuredType(content) != type) {
+        throw StateError('Invalid structured content');
+      }
+      if (!mounted ||
+          scope != _draftPreviewScope ||
+          ModalRoute.of(context)?.isCurrent == false) {
+        return;
+      }
 
-    return Container(
-      width: 260 * scale,
-      padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 2),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(
-            question,
-            style: TextStyle(
-              color: foreground,
-              fontSize: 15.5 * scale,
-              fontWeight: FontWeight.w600,
-              fontFamily: null,
-            ),
+      Future<String?> save(
+        String heading,
+        Map<String, dynamic> content,
+        String configKey,
+        Map<String, dynamic> config,
+      ) async {
+        if (!mounted || scope != _draftPreviewScope) return genericError;
+        try {
+          final plaintext = jsonEncode(content);
+          final body = await _encryptCustomContent(
+            plaintext,
+            chatId,
+            otherUser,
+          );
+          final encryptedHeading = await _encryptCustomContent(
+            heading,
+            chatId,
+            otherUser,
+          );
+          if (!mounted ||
+              scope != _draftPreviewScope ||
+              body.isEmpty ||
+              encryptedHeading.isEmpty) {
+            return genericError;
+          }
+          final response = await _apiService.dio.postUri(
+            _structuredUrl('structured-messages/$id/'),
+            data: {
+              'version': version,
+              'encrypted_content': body,
+              'encrypted_heading': encryptedHeading,
+              configKey: config,
+            },
+          );
+          final updated = xbTodoMap(response.data);
+          if (updated['message'] is! Map || updated['version'] == null) {
+            return genericError;
+          }
+          if (mounted && scope == _draftPreviewScope) {
+            await _applyStructuredSnapshot(updated, plaintext: plaintext);
+          }
+          return null;
+        } on DioException catch (error) {
+          final code = xbTodoMap(error.response?.data)['code'];
+          return switch (code) {
+            'structured_conflict' => conflict,
+            'structured_poll_voted' => voted,
+            _ => genericError,
+          };
+        } catch (_) {
+          return genericError;
+        }
+      }
+
+      if (type == 'poll') {
+        await CreatePollModal.show(
+          context,
+          initial: PollDraft.fromContent(
+            content,
+            state: xbTodoMap(source['poll_state']),
           ),
-          SizedBox(height: 2),
-          Text(
-            isMultipleChoice
-                ? (l10n?.allowMultipleAnswers ?? 'Выбор нескольких вариантов')
-                : (l10n?.singleChoice ?? 'Одиночный выбор'),
-            style: TextStyle(
-              color: foreground.withValues(alpha: 0.55),
-              fontSize: 10.5 * scale,
-              fontFamily: null,
-            ),
+          hasVotes: _pollCounts(
+            source,
+          ).values.any((count) => xbPollCount(count) > 0),
+          onSave: (draft) => save(
+            draft.question,
+            draft.toContent(),
+            'poll_config',
+            draft.toConfig(),
           ),
-          const SizedBox(height: 12),
-          ...List.generate(options.length, (index) {
-            final option = options[index];
-            final optionId = option['id']?.toString() ?? '';
-            final optionText = option['text']?.toString() ?? '';
-
-            final rawVotes = votesByOption[optionId];
-            final optionVotes = rawVotes is num
-                ? rawVotes.toInt()
-                : (int.tryParse(rawVotes?.toString() ?? '') ?? 0);
-            final double percent = totalVotes > 0
-                ? (optionVotes / totalVotes)
-                : 0.0;
-            final percentText = '${(percent * 100).round()}%';
-            final isSelected = userVotes.contains(optionId);
-
-            return Padding(
-              padding: const EdgeInsets.symmetric(vertical: 4.0),
-              child: GestureDetector(
-                onTap: () {
-                  final nextSelected = !isSelected;
-                  _updatePollLocalVote(
-                    pollMsgId,
-                    optionId,
-                    !nextSelected,
-                    _myId?.toString() ?? '',
-                  );
-                  // Send WebSocket update
-                  _webSocketService?.sendMessage({
-                    'type': 'poll_vote',
-                    'poll_message_id': pollMsgId,
-                    'option_id': optionId,
-                  });
-                },
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(8),
-                  child: Stack(
-                    children: [
-                      // Progress background
-                      Positioned.fill(
-                        child: Align(
-                          alignment: Alignment.centerLeft,
-                          child: AnimatedFractionallySizedBox(
-                            duration: const Duration(milliseconds: 300),
-                            curve: Curves.easeOutCubic,
-                            widthFactor: percent,
-                            child: AnimatedContainer(
-                              duration: const Duration(milliseconds: 300),
-                              curve: Curves.easeOutCubic,
-                              color: foreground.withValues(
-                                alpha: isSelected ? 0.18 : 0.07,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                      // Text & percentage row
-                      AnimatedContainer(
-                        duration: const Duration(milliseconds: 300),
-                        curve: Curves.easeOutCubic,
-                        padding: const EdgeInsets.symmetric(
-                          vertical: 8,
-                          horizontal: 10,
-                        ),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(
-                            color: isSelected
-                                ? foreground.withValues(alpha: 0.45)
-                                : Colors.transparent,
-                            width: 1,
-                          ),
-                        ),
-                        child: Row(
-                          children: [
-                            AnimatedSize(
-                              duration: const Duration(milliseconds: 250),
-                              curve: Curves.easeOutCubic,
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  if (isSelected) ...[
-                                    Icon(
-                                      Icons.check_circle_rounded,
-                                      color: foreground,
-                                      size: 14 * scale,
-                                    ),
-                                    const SizedBox(width: 6),
-                                  ],
-                                ],
-                              ),
-                            ),
-                            Expanded(
-                              child: AnimatedDefaultTextStyle(
-                                duration: const Duration(milliseconds: 250),
-                                curve: Curves.easeOutCubic,
-                                style: TextStyle(
-                                  color: foreground,
-                                  fontSize: 13.5 * scale,
-                                  fontWeight: isSelected
-                                      ? FontWeight.w500
-                                      : FontWeight.w400,
-                                  fontFamily: null,
-                                ),
-                                child: Text(optionText),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            AnimatedDefaultTextStyle(
-                              duration: const Duration(milliseconds: 250),
-                              curve: Curves.easeOutCubic,
-                              style: TextStyle(
-                                color: foreground.withValues(alpha: 0.72),
-                                fontSize: 12 * scale,
-                                fontWeight: FontWeight.w500,
-                                fontFamily: null,
-                              ),
-                              child: Text(percentText),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            );
-          }),
-          SizedBox(height: 8),
-          Text(
-            totalVotes == 0
-                ? (AppLocalizations.of(context)?.netGolosov_17d0 ?? 'Fallback')
-                : '$totalVotes ${_formatVotesCountText(totalVotes)}',
-            style: TextStyle(
-              color: foreground.withValues(alpha: 0.55),
-              fontSize: 11 * scale,
-              fontFamily: null,
-            ),
+        );
+      } else {
+        await showXbTodoComposer(
+          context,
+          _apiService.dio,
+          chatId,
+          supportsAssignment: _supportsTodoAssignment(chatId),
+          initial: XbTodoDraft.fromContent(
+            content,
+            xbTodoMap(source['todo_assignees']),
           ),
-        ],
-      ),
-    );
+          onSave: (draft) => save(
+            draft.title,
+            xbTodoPayload(draft),
+            'todo_config',
+            draft.toConfig(),
+          ),
+        );
+      }
+    } catch (_) {
+      if (mounted && scope == _draftPreviewScope) {
+        CustomToast.show(context, genericError, type: ToastType.error);
+      }
+    } finally {
+      _editingStructuredMessage = false;
+    }
   }
 
   /// Заголовок с JWT-токеном — только для запросов к нашему API. Медиа теперь
@@ -15259,17 +15620,6 @@ class _MessengerScreenState extends State<MessengerScreen> {
     );
   }
 
-  String _formatVotesCountText(int count) {
-    if (count % 10 == 1 && count % 100 != 11) {
-      return (AppLocalizations.of(context)?.golos_6b94 ?? 'Fallback');
-    } else if ((count % 10 >= 2 && count % 10 <= 4) &&
-        (count % 100 < 10 || count % 100 >= 20)) {
-      return (AppLocalizations.of(context)?.golosa_bb8d ?? 'Fallback');
-    } else {
-      return (AppLocalizations.of(context)?.golosov_7f51 ?? 'Fallback');
-    }
-  }
-
   /// Выбор представления: фото в чате или обычный файл.
   /// Оба режима передают исходные байты без JPEG-перекодирования.
   Future<bool?> _showCompressImageDialog() {
@@ -15277,6 +15627,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
   }
 
   Future<void> _pickAndStageFile() async {
+    if (!_canUseComposer) return;
     final chatId = (_selectedChat?['chat_id'] ?? _selectedChat?['id'])
         ?.toString();
     if (chatId == null) return;
@@ -15529,107 +15880,94 @@ class _MessengerScreenState extends State<MessengerScreen> {
     }
   }
 
-  Future<void> _sendCustomMessage(String text, {Map<String, dynamic>? todoConfig}) async {
-    if (_selectedChat == null) return;
+  Future<String> _encryptCustomContent(
+    String plaintext,
+    String chatId,
+    Map<String, dynamic>? otherUser,
+  ) async {
+    if (chatId.startsWith('favorites_') || chatId == 'favorites') {
+      final user = _myId?.toString();
+      return user == null
+          ? ''
+          : _cryptoService.encryptFavoritesMessage(plaintext, user);
+    }
+    if (chatId.startsWith('personal_')) {
+      final peerKey = await _getPeerPublicKey(
+        otherUser,
+        chatId: chatId,
+        refresh: true,
+      );
+      if (peerKey == null) return '';
+      if (peerKey != 'bot') {
+        return _cryptoService.encryptPersonalMessage(
+          plaintext,
+          peerKey,
+          chatId,
+        );
+      }
+    }
+    final groupKey = await _getGroupChatKey(chatId);
+    return groupKey == null
+        ? ''
+        : _cryptoService.encryptGroupMessage(plaintext, groupKey);
+  }
 
+  Future<void> _sendCustomMessage(
+    String text, {
+    Map<String, dynamic>? structuredConfig,
+  }) async {
+    if (!_canUseComposer) return;
     if (_isSlowModeActive) {
       _showSlowModeBlockedToast();
       return;
     }
 
     final chatId = _selectedChat!['chat_id'] as String;
-    final myUserId = _myId?.toString();
+    final scope = _draftPreviewScope;
     final otherUser = _selectedChat!['other_user'] as Map<String, dynamic>?;
+    final content = xbTodoMap(text);
+    final structured = _structuredType(content);
+    final heading = structured == 'poll'
+        ? content['question']
+        : content['title'];
+    void showStructuredError() {
+      if (structured == null || !mounted || scope != _draftPreviewScope) return;
+      final key = structured == 'poll'
+          ? 'pollModal.sendError'
+          : 'todoModal.sendError';
+      CustomToast.show(
+        context,
+        structuredMessageText(context, key),
+        type: ToastType.error,
+      );
+    }
 
-    String encryptedText = "";
+    final String encryptedText;
+    final String encryptedHeading;
     try {
-      if (chatId.startsWith('favorites_') || chatId == 'favorites') {
-        if (myUserId == null) return;
-        encryptedText = await _cryptoService.encryptFavoritesMessage(
-          text,
-          myUserId,
-        );
-      } else if (chatId.startsWith('personal_')) {
-        final peerPubKey = await _getPeerPublicKey(
-          otherUser,
-          chatId: chatId,
-          refresh: true,
-        );
-        if (peerPubKey == null) return;
-        if (peerPubKey == 'bot') {
-          final chatKeyHex = await _getGroupChatKey(chatId);
-          if (chatKeyHex == null) return;
-          encryptedText = await _cryptoService.encryptGroupMessage(
-            text,
-            chatKeyHex,
-          );
-        } else {
-          encryptedText = await _cryptoService.encryptPersonalMessage(
-            text,
-            peerPubKey,
-            chatId,
-          );
-        }
-      } else if (chatId.startsWith('group_') || chatId.startsWith('channel_')) {
-        final chatKeyHex = await _getGroupChatKey(chatId);
-        if (chatKeyHex == null) return;
-        encryptedText = await _cryptoService.encryptGroupMessage(
-          text,
-          chatKeyHex,
-        );
-      }
-    } catch (e) {
+      encryptedText = await _encryptCustomContent(text, chatId, otherUser);
+      encryptedHeading = structured == null
+          ? ''
+          : await _encryptCustomContent(
+              heading?.toString() ?? '',
+              chatId,
+              otherUser,
+            );
+    } catch (error) {
       Logger.error(
         'MessengerScreen',
         'Encryption failed for custom message',
-        e,
+        error,
       );
+      showStructuredError();
       return;
     }
 
-    if (encryptedText.isEmpty) return;
-
-    // Helper to encrypt additional plaintext (like titles or questions) using the same logic
-    Future<String> encryptString(String plaintext) async {
-      try {
-        if (chatId.startsWith('favorites_') || chatId == 'favorites') {
-          if (myUserId == null) return "";
-          return await _cryptoService.encryptFavoritesMessage(
-            plaintext,
-            myUserId,
-          );
-        } else if (chatId.startsWith('personal_')) {
-          final peerPubKey = await _getPeerPublicKey(
-            otherUser,
-            chatId: chatId,
-            refresh: true,
-          );
-          if (peerPubKey == null) return "";
-          if (peerPubKey == 'bot') {
-            final chatKeyHex = await _getGroupChatKey(chatId);
-            if (chatKeyHex == null) return "";
-            return await _cryptoService.encryptGroupMessage(
-              plaintext,
-              chatKeyHex,
-            );
-          } else {
-            return await _cryptoService.encryptPersonalMessage(
-              plaintext,
-              peerPubKey,
-              chatId,
-            );
-          }
-        } else if (chatId.startsWith('group_') ||
-            chatId.startsWith('channel_')) {
-          final chatKeyHex = await _getGroupChatKey(chatId);
-          if (chatKeyHex == null) return "";
-          return await _cryptoService.encryptGroupMessage(
-            plaintext,
-            chatKeyHex,
-          );
-        }
-      } catch (_) {}
-      return "";
+    if (!mounted || scope != _draftPreviewScope || !_canUseComposer) return;
+    if (encryptedText.isEmpty ||
+        (structured != null && encryptedHeading.isEmpty)) {
+      showStructuredError();
+      return;
     }
 
     // Save locally
@@ -15637,37 +15975,24 @@ class _MessengerScreenState extends State<MessengerScreen> {
 
     bool sentViaWs = false;
     if (_webSocketService != null && _webSocketService!.isConnected) {
-      Map<String, dynamic>? parsedJson;
-      try {
-        parsedJson = jsonDecode(text) as Map<String, dynamic>?;
-      } catch (_) {}
-
-      if (parsedJson != null && parsedJson['type'] == 'todo_list') {
-        final title =
-            parsedJson['title'] as String? ??
-            (AppLocalizations.of(context)?.bezNazvaniya_6584 ?? 'Fallback');
-        final encryptedTitle = await encryptString(title);
+      final parsedJson = content;
+      if (structured == 'todo_list') {
         sentViaWs = _webSocketService!.sendMessage({
           'type': 'todo_list_message',
           'encrypted_content': encryptedText,
-          'encrypted_title': encryptedTitle,
-          if (todoConfig == null) 'title': title,
-          if (todoConfig != null) 'todo_config': todoConfig,
+          'encrypted_title': encryptedHeading,
+          'todo_config': structuredConfig,
           'chat_id': chatId,
         });
-      } else if (parsedJson != null && parsedJson['type'] == 'poll') {
-        final question =
-            parsedJson['question'] as String? ??
-            (AppLocalizations.of(context)?.bezVoprosa_d390 ?? 'Fallback');
-        final encryptedQuestion = await encryptString(question);
+      } else if (structured == 'poll') {
         sentViaWs = _webSocketService!.sendMessage({
           'type': 'poll_message',
           'encrypted_content': encryptedText,
-          'encrypted_question': encryptedQuestion,
-          'question': question,
+          'encrypted_question': encryptedHeading,
+          'poll_config': structuredConfig,
           'chat_id': chatId,
         });
-      } else if (parsedJson != null && parsedJson['type'] == 'voice') {
+      } else if (parsedJson['type'] == 'voice') {
         sentViaWs = _webSocketService!.sendMessage({
           'type': 'voice_message',
           'file_id': parsedJson['file_id'],
@@ -15675,7 +16000,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
           'chat_id': chatId,
           'encrypted_text': encryptedText,
         });
-      } else if (parsedJson != null && parsedJson['type'] == 'video_message') {
+      } else if (parsedJson['type'] == 'video_message') {
         sentViaWs = _webSocketService!.sendMessage({
           'type': 'video_message',
           'file_id': parsedJson['file_id'],
@@ -15683,7 +16008,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
           'chat_id': chatId,
           'encrypted_text': encryptedText,
         });
-      } else if (parsedJson != null && parsedJson['type'] == 'file') {
+      } else if (parsedJson['type'] == 'file') {
         sentViaWs = _webSocketService!.sendMessage({
           'type': 'encrypted_message',
           'chat_id': chatId,
@@ -15700,12 +16025,15 @@ class _MessengerScreenState extends State<MessengerScreen> {
 
     if (!sentViaWs) {
       _sentPlaintexts.remove(encryptedText);
-      if (todoConfig != null) {
-        if (mounted) CustomToast.show(context, 'Не удалось отправить задачи с исполнителями.', type: ToastType.error);
+      if (structured != null) {
+        showStructuredError();
         return;
       }
       final res = await _apiService.sendMessage(chatId, encryptedText);
-      if (res.success && res.data != null) {
+      if (mounted &&
+          scope == _draftPreviewScope &&
+          res.success &&
+          res.data != null) {
         final newMsg = res.data!;
         final dynamic rawId = newMsg['id'];
         final id = rawId is int ? rawId : (int.tryParse(rawId.toString()) ?? 0);
@@ -15724,6 +16052,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
   }
 
   void _startRecording() async {
+    if (!_canUseComposer) return;
     if (_showSendButton) return;
 
     setState(() {
@@ -16318,375 +16647,36 @@ class _MessengerScreenState extends State<MessengerScreen> {
     }
   }
 
+  bool _supportsTodoAssignment(String chatId) =>
+      chatId.startsWith('personal_') || chatId.startsWith('group_');
+
   Future<void> _showTodoSendDialog() async {
-    final chatId = (_selectedChat?['chat_id'] ?? _selectedChat?['id'])?.toString();
+    if (!_canUseComposer) return;
+    final chatId = _selectedChat?['chat_id']?.toString();
     if (chatId == null) return;
-    final draft = await showXbTodoComposer(context, _apiService.dio, chatId);
-    if (draft == null || !mounted ||
-        (_selectedChat?['chat_id'] ?? _selectedChat?['id'])?.toString() != chatId) return;
-    await _sendCustomMessage(jsonEncode(xbTodoPayload(draft)), todoConfig: xbTodoConfig(draft.items));
+    final scope = _draftPreviewScope;
+    final draft = await showXbTodoComposer(
+      context,
+      _apiService.dio,
+      chatId,
+      supportsAssignment: _supportsTodoAssignment(chatId),
+    );
+    if (draft == null || !mounted || scope != _draftPreviewScope) return;
+    await _sendCustomMessage(
+      jsonEncode(xbTodoPayload(draft)),
+      structuredConfig: draft.toConfig(),
+    );
   }
 
-  void _showPollSendDialog() {
-    final l10n = AppLocalizations.of(context);
-    final questionController = TextEditingController();
-    final List<TextEditingController> optionsControllers = [
-      TextEditingController(),
-      TextEditingController(),
-    ];
-    bool isMultipleChoice = false;
-
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final scaleProvider = Provider.of<ScaleProvider>(context, listen: false);
-    final scale = scaleProvider.scale;
-    final activeBrandColor = const Color(0xFF2563EB);
-
-    showGeneralDialog(
-      context: context,
-      barrierLabel: "PollDialog",
-      barrierDismissible: true,
-      barrierColor: isDark
-          ? Colors.black.withOpacity(0.85)
-          : Colors.black.withOpacity(0.3),
-      transitionDuration: const Duration(milliseconds: 200),
-      transitionBuilder: (context, anim1, anim2, child) {
-        return FadeTransition(
-          opacity: anim1,
-          child: ScaleTransition(
-            scale: Tween<double>(
-              begin: 0.98,
-              end: 1.0,
-            ).animate(CurvedAnimation(parent: anim1, curve: Curves.easeOut)),
-            child: child,
-          ),
-        );
-      },
-      pageBuilder: (context, anim1, anim2) {
-        return StatefulBuilder(
-          builder: (context, setModalState) {
-            final screenSize = MediaQuery.of(context).size;
-            final bgColor =
-                context.xnxColor("surface") ??
-                (isDark ? const Color(0xFF0C0C0C) : Colors.white);
-            final borderColor =
-                context.xnxColor("border") ??
-                (isDark ? const Color(0xFF1E1E1E) : const Color(0xFFEBEBEB));
-
-            return Material(
-              type: MaterialType.transparency,
-              child: Center(
-                child: Container(
-                  width: 380 * scale,
-                  constraints: BoxConstraints(
-                    maxHeight: screenSize.height * 0.8,
-                  ),
-                  margin: EdgeInsets.all(20 * scale),
-                  decoration: BoxDecoration(
-                    color: bgColor,
-                    borderRadius: BorderRadius.circular(12 * scale),
-                    border: Border.all(color: borderColor, width: 1),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withOpacity(isDark ? 0.6 : 0.06),
-                        blurRadius: 24 * scale,
-                        offset: Offset(0, 8 * scale),
-                      ),
-                    ],
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      // Header
-                      Padding(
-                        padding: EdgeInsets.fromLTRB(
-                          20 * scale,
-                          20 * scale,
-                          20 * scale,
-                          12 * scale,
-                        ),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text(
-                              l10n?.createPoll ?? 'СОЗДАТЬ ОПРОС',
-                              style: TextStyle(
-                                fontSize: 10 * scale,
-                                fontWeight: FontWeight.w600,
-                                letterSpacing: 1.5 * scale,
-                                color:
-                                    context.xnxColor("text-muted") ??
-                                    (isDark ? Colors.white38 : Colors.black38),
-                                fontFamily: null,
-                              ),
-                            ),
-                            GestureDetector(
-                              onTap: () => Navigator.of(context).pop(),
-                              child: MouseRegion(
-                                cursor: SystemMouseCursors.click,
-                                child: Icon(
-                                  Icons.close_rounded,
-                                  size: 16 * scale,
-                                  color: isDark
-                                      ? Colors.white38
-                                      : Colors.black38,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-
-                      Flexible(
-                        child: SingleChildScrollView(
-                          padding: EdgeInsets.symmetric(horizontal: 20 * scale),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              SizedBox(height: 12),
-                              TextField(
-                                controller: questionController,
-                                style: TextStyle(fontSize: 14 * scale),
-                                decoration: InputDecoration(
-                                  labelText: l10n?.pollQuestion ?? 'Вопрос',
-                                  labelStyle: TextStyle(fontSize: 12 * scale),
-                                  border: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(
-                                      8 * scale,
-                                    ),
-                                    borderSide: BorderSide(color: borderColor),
-                                  ),
-                                  focusedBorder: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(
-                                      8 * scale,
-                                    ),
-                                    borderSide: BorderSide(
-                                      color: activeBrandColor,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(height: 16),
-                              Text(
-                                l10n?.pollOptions ?? 'Варианты ответа',
-                                style: TextStyle(
-                                  fontSize: 12 * scale,
-                                  fontWeight: FontWeight.w600,
-                                  color:
-                                      context.xnxColor("text-muted") ??
-                                      (isDark
-                                          ? Colors.white54
-                                          : Colors.black54),
-                                ),
-                              ),
-                              const SizedBox(height: 8),
-                              ...optionsControllers.asMap().entries.map((e) {
-                                final i = e.key;
-                                final controller = e.value;
-                                return Padding(
-                                  padding: EdgeInsets.only(bottom: 8 * scale),
-                                  child: Row(
-                                    children: [
-                                      Expanded(
-                                        child: TextField(
-                                          controller: controller,
-                                          style: TextStyle(
-                                            fontSize: 14 * scale,
-                                          ),
-                                          decoration: InputDecoration(
-                                            hintText:
-                                                '${l10n?.optionHintPrefix ?? "Вариант"} ${i + 1}',
-                                            contentPadding:
-                                                EdgeInsets.symmetric(
-                                                  horizontal: 12 * scale,
-                                                  vertical: 10 * scale,
-                                                ),
-                                            border: OutlineInputBorder(
-                                              borderRadius:
-                                                  BorderRadius.circular(
-                                                    8 * scale,
-                                                  ),
-                                              borderSide: BorderSide(
-                                                color: borderColor,
-                                              ),
-                                            ),
-                                            focusedBorder: OutlineInputBorder(
-                                              borderRadius:
-                                                  BorderRadius.circular(
-                                                    8 * scale,
-                                                  ),
-                                              borderSide: BorderSide(
-                                                color: activeBrandColor,
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                      if (optionsControllers.length > 1) ...[
-                                        const SizedBox(width: 8),
-                                        IconButton(
-                                          icon: const Icon(Icons.close),
-                                          iconSize: 18 * scale,
-                                          color: isDark
-                                              ? Colors.white38
-                                              : Colors.black38,
-                                          onPressed: () {
-                                            setModalState(() {
-                                              optionsControllers.removeAt(i);
-                                            });
-                                          },
-                                        ),
-                                      ],
-                                    ],
-                                  ),
-                                );
-                              }).toList(),
-                              const SizedBox(height: 8),
-                              TextButton.icon(
-                                onPressed: () {
-                                  setModalState(() {
-                                    optionsControllers.add(
-                                      TextEditingController(),
-                                    );
-                                  });
-                                },
-                                icon: Icon(Icons.add, size: 18 * scale),
-                                label: Text(
-                                  l10n?.addPollOption ?? '+ Добавить вариант',
-                                  style: TextStyle(fontSize: 13 * scale),
-                                ),
-                                style: TextButton.styleFrom(
-                                  foregroundColor: activeBrandColor,
-                                  padding: EdgeInsets.symmetric(
-                                    vertical: 8 * scale,
-                                    horizontal: 12 * scale,
-                                  ),
-                                ),
-                              ),
-                              SizedBox(height: 12),
-                              Theme(
-                                data: Theme.of(context).copyWith(
-                                  unselectedWidgetColor:
-                                      context.xnxColor("text-muted") ??
-                                      (isDark
-                                          ? Colors.white54
-                                          : Colors.black54),
-                                ),
-                                child: CheckboxListTile(
-                                  title: Text(
-                                    l10n?.allowMultipleAnswers ??
-                                        'Выбор нескольких вариантов',
-                                    style: TextStyle(fontSize: 13 * scale),
-                                  ),
-                                  value: isMultipleChoice,
-                                  activeColor: activeBrandColor,
-                                  contentPadding: EdgeInsets.zero,
-                                  controlAffinity:
-                                      ListTileControlAffinity.leading,
-                                  onChanged: (val) {
-                                    setModalState(() {
-                                      isMultipleChoice = val ?? false;
-                                    });
-                                  },
-                                ),
-                              ),
-                              SizedBox(height: 12),
-                            ],
-                          ),
-                        ),
-                      ),
-
-                      // Footer Actions
-                      Container(
-                        padding: EdgeInsets.all(20 * scale),
-                        decoration: BoxDecoration(
-                          border: Border(top: BorderSide(color: borderColor)),
-                        ),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.end,
-                          children: [
-                            TextButton(
-                              onPressed: () => Navigator.pop(context),
-                              style: TextButton.styleFrom(
-                                foregroundColor:
-                                    context.xnxColor("text-secondary") ??
-                                    (isDark ? Colors.white70 : Colors.black87),
-                                padding: EdgeInsets.symmetric(
-                                  horizontal: 16 * scale,
-                                  vertical: 12 * scale,
-                                ),
-                              ),
-                              child: Text(
-                                (AppLocalizations.of(context)?.otmena_987b ??
-                                    'Fallback'),
-                                style: TextStyle(fontSize: 13 * scale),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            ElevatedButton(
-                              onPressed: () {
-                                final question = questionController.text.trim();
-                                final lines = optionsControllers
-                                    .map((c) => c.text.trim())
-                                    .where((l) => l.isNotEmpty)
-                                    .toList();
-                                if (question.isEmpty || lines.isEmpty) return;
-
-                                Navigator.pop(context);
-                                final List<Map<String, String>> optionsList =
-                                    lines
-                                        .asMap()
-                                        .entries
-                                        .map(
-                                          (e) => {
-                                            'id': 'opt_${e.key}',
-                                            'text': e.value,
-                                          },
-                                        )
-                                        .toList();
-                                final payload = jsonEncode({
-                                  'type': 'poll',
-                                  'question': question,
-                                  'options': optionsList,
-                                  'is_multiple_choice': isMultipleChoice,
-                                  'is_native': true,
-                                });
-                                _sendCustomMessage(payload);
-                              },
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: activeBrandColor,
-                                foregroundColor: Colors.white,
-                                elevation: 0,
-                                padding: EdgeInsets.symmetric(
-                                  horizontal: 20 * scale,
-                                  vertical: 12 * scale,
-                                ),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(
-                                    8 * scale,
-                                  ),
-                                ),
-                              ),
-                              child: Text(
-                                (AppLocalizations.of(context)?.sozdat_b059 ??
-                                    'Fallback'),
-                                style: TextStyle(
-                                  fontSize: 13 * scale,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            );
-          },
-        );
-      },
+  Future<void> _showPollSendDialog() async {
+    if (!_canUseComposer) return;
+    if (_selectedChat == null) return;
+    final scope = _draftPreviewScope;
+    final draft = await CreatePollModal.show(context);
+    if (draft == null || !mounted || scope != _draftPreviewScope) return;
+    await _sendCustomMessage(
+      jsonEncode(draft.toContent()),
+      structuredConfig: draft.toConfig(),
     );
   }
 }

@@ -1323,6 +1323,7 @@ class ApiService {
       final options = await _getAuthOptions();
       final queryParams = {
         'chat_id': chatId,
+        if (chatId.startsWith('channel_')) 'include_channel_comments': '1',
         if (limit != null) 'limit': limit,
         if (offset != null) 'offset': offset,
       };

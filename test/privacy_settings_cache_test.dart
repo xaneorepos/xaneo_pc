@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:xaneo_dropdown/xaneo_dropdown.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xaneo/l10n/app_localizations.dart';
@@ -80,9 +81,9 @@ void main() {
       await tester.tap(privacy);
       await tester.pumpAndSettle();
 
-      final controls = find.byType(XaneoCustomDropdown);
-      XaneoCustomDropdown control(int index) =>
-          tester.widget<XaneoCustomDropdown>(controls.at(index));
+      final controls = find.byType(XaneoCustomDropdown<String?>);
+      XaneoCustomDropdown<String?> control(int index) =>
+          tester.widget<XaneoCustomDropdown<String?>>(controls.at(index));
       expect(control(0).value, 'contacts');
       expect(control(1).value, isNull);
       control(0).onChanged!('nobody');

@@ -7,6 +7,7 @@ import hashlib
 import json
 import urllib.request
 import urllib.parse
+from pathlib import Path
 
 def calculate_sha256(filepath):
     sha256 = hashlib.sha256()
@@ -100,6 +101,25 @@ def get_git_info():
         print(f"Could not retrieve git info: {e}")
     return info
 
+def get_devlog(changelog_path, version):
+    if not changelog_path.is_file():
+        return ""
+
+    sections = {}
+    current = None
+    for line in changelog_path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("## "):
+            current = line[3:].strip().removeprefix("v")
+            sections[current] = []
+        elif current is not None:
+            sections[current].append(line)
+
+    def read_section(name):
+        return "\n".join(sections.get(name, [])).strip()
+
+    return read_section(version.strip().removeprefix("v")) or read_section("Unreleased")
+
+
 def main():
     artifacts_dir = sys.argv[1] if len(sys.argv) > 1 else 'artifacts'
     dist_dir = sys.argv[2] if len(sys.argv) > 2 else 'release_dist'
@@ -143,6 +163,12 @@ def main():
 
     # Generate Markdown content for GitHub release body
     md_content = []
+    changelog_path = Path(__file__).resolve().parents[1] / "CHANGELOG.md"
+    devlog = get_devlog(changelog_path, os.environ.get("RELEASE_VERSION", ""))
+    if devlog:
+        md_content.extend(["## Девлог", "", devlog, ""])
+    else:
+        print("::warning::No release notes found for this build in CHANGELOG.md")
 
     git_info = get_git_info()
     if git_info and 'sha' in git_info:
@@ -151,7 +177,7 @@ def main():
         if server_repo:
             commit_link = f"[`{git_info['short_sha']}`](https://github.com/{server_repo}/commit/{git_info['sha']})"
 
-        md_content.append("## 📌 Release Commit & Details\n")
+        md_content.extend(["<details>", "<summary>Commit and build details</summary>", ""])
         md_content.append(f"- **Commit:** {commit_link}")
         md_content.append(f"- **Author:** `{git_info.get('author', 'CI/CD')}`")
         md_content.append(f"- **Date:** `{git_info.get('date', '')}`\n")
@@ -168,6 +194,8 @@ def main():
             for c in git_info['changelog']:
                 md_content.append(f"- {c}")
             md_content.append("")
+
+        md_content.extend(["", "</details>", ""])
 
     md_content.append("## 🛡️ Security Scans & File Integrity\n")
     md_content.append("All binaries are scanned for malware and verified. You can review the VirusTotal scan reports and SHA-256 checksums below:\n")

@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:xaneo_dropdown/xaneo_dropdown.dart';
 import '../l10n/appearance_strings.dart';
 import '../models/xnx_theme.dart';
 import 'xnx_import_tile.dart';
@@ -372,26 +373,19 @@ class XnxThemeEditor extends StatelessWidget {
             ],
           ),
         ),
-        DropdownButtonFormField<String>(
-          key: ValueKey(
-            'font-${active.fontFamily}-${active.fontUrl}-$customFont',
-          ),
-          initialValue: active.fontFamily,
-          hint: Text(active.fontFamily),
-          decoration: InputDecoration(labelText: strings.get('font')),
-          items: [
-            const DropdownMenuItem(value: 'Inter', child: Text('Inter')),
-            const DropdownMenuItem(value: 'Onest', child: Text('Onest')),
-            const DropdownMenuItem(value: 'Geist', child: Text('Geist')),
-            DropdownMenuItem(
-              value: 'Segoe UI',
-              child: Text(strings.get('systemFont')),
-            ),
+        XaneoCustomDropdown<String>(
+          value: active.fontFamily,
+          hint: active.fontFamily,
+          label: strings.get('font'),
+          expanded: true,
+          isDark: isDark,
+          options: [
+            ('Inter', 'Inter'),
+            ('Onest', 'Onest'),
+            ('Geist', 'Geist'),
+            ('Segoe UI', strings.get('systemFont')),
             if (customFont != null)
-              DropdownMenuItem(
-                value: customFont,
-                child: Text(strings.get('configFont', customFont)),
-              ),
+              (customFont, strings.get('configFont', customFont)),
             if (customFont == null &&
                 !const {
                   'Inter',
@@ -399,14 +393,9 @@ class XnxThemeEditor extends StatelessWidget {
                   'Geist',
                   'Segoe UI',
                 }.contains(active.fontFamily))
-              DropdownMenuItem(
-                value: active.fontFamily,
-                child: Text(strings.get('configFont', active.fontFamily)),
-              ),
+              (active.fontFamily, strings.get('configFont', active.fontFamily)),
           ],
-          onChanged: (value) {
-            if (value != null) _apply(context, current.withFontFamily(value));
-          },
+          onChanged: (value) => _apply(context, current.withFontFamily(value)),
         ),
         const SizedBox(height: 12),
         XnxImportTile(

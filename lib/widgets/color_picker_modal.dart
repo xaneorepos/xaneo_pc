@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:xaneo_dropdown/xaneo_dropdown.dart';
 import 'package:flutter_colorpicker/flutter_colorpicker.dart';
 
 import '../models/message_color_presets.dart';
@@ -265,26 +266,17 @@ class _GradientPickerModalState
           ],
         ),
         SizedBox(height: 12 * scale),
-        DropdownButtonFormField<GradientDirection>(
-          initialValue: _direction,
-          isExpanded: true,
-          items: [
-            DropdownMenuItem(
-              value: GradientDirection.diagonal,
-              child: Text(l10n.diagonal),
-            ),
-            DropdownMenuItem(
-              value: GradientDirection.vertical,
-              child: Text(l10n.vertical),
-            ),
-            DropdownMenuItem(
-              value: GradientDirection.horizontal,
-              child: Text(l10n.horizontal),
-            ),
+        XaneoCustomDropdown<GradientDirection>(
+          value: _direction,
+          expanded: true,
+          isDark: isDark,
+          scale: scale,
+          options: [
+            (GradientDirection.diagonal, l10n.diagonal),
+            (GradientDirection.vertical, l10n.vertical),
+            (GradientDirection.horizontal, l10n.horizontal),
           ],
-          onChanged: (v) {
-            if (v != null) setState(() => _direction = v);
-          },
+          onChanged: (direction) => setState(() => _direction = direction),
         ),
         SizedBox(height: 16 * scale),
         Row(

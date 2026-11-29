@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:xaneo_dropdown/xaneo_dropdown.dart';
 import 'package:xaneo/models/xnx_theme.dart';
 import 'package:xaneo/widgets/xnx_theme_editor.dart';
 
@@ -100,7 +101,7 @@ void main() {
         ),
       ),
     ));
-    final dropdown = find.byType(DropdownButtonFormField<String>);
+    final dropdown = find.byType(XaneoCustomDropdown<String>);
     await tester.ensureVisible(dropdown);
     await tester.tap(dropdown);
     await tester.pumpAndSettle();

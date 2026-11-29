@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:xaneo_dropdown/xaneo_dropdown.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../utils/xb_media_cache.dart';
@@ -1222,19 +1223,16 @@ class _XbAppearanceEditorState extends State<_XbAppearanceEditor> {
       ExpansionTile(
         title: const Text('Стиль и цвета профиля'),
         children: [
-          DropdownButtonFormField<String>(
-            initialValue: _profileDraft['style']?.toString() ?? 'aurora',
-            items: const [
-              DropdownMenuItem(value: 'aurora', child: Text('Градиент')),
-              DropdownMenuItem(value: 'grid', child: Text('Сетка')),
-              DropdownMenuItem(value: 'minimal', child: Text('Минимализм')),
+          XaneoCustomDropdown<String>(
+            value: _profileDraft['style']?.toString() ?? 'aurora',
+            expanded: true,
+            options: const [
+              ('aurora', 'Градиент'),
+              ('grid', 'Сетка'),
+              ('minimal', 'Минимализм'),
             ],
             onChanged: _canEdit && !_busy
-                ? (style) {
-                    if (style != null) {
-                      setState(() => _profileDraft['style'] = style);
-                    }
-                  }
+                ? (style) => setState(() => _profileDraft['style'] = style)
                 : null,
           ),
           for (final key in _profileDraft.keys)

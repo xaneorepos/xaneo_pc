@@ -1,7 +1,7 @@
 import '../config/feature_flags.dart';
 import 'dart:io';
-import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'package:xaneo_dropdown/xaneo_dropdown.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:file_picker/file_picker.dart';
@@ -3862,12 +3862,25 @@ class _XaneoSettingsModalState
               ),
             ),
           ),
-          XaneoCustomDropdown(
-            value: value,
-            options: options,
-            onChanged: _privacySaving ? null : onChanged,
-            isDark: isDark,
-            scale: scale,
+          SizedBox(width: 8 * scale),
+          Flexible(
+            child: Align(
+              alignment: AlignmentDirectional.centerEnd,
+              child: XaneoCustomDropdown<String?>(
+                value: value,
+                options: options,
+                onChanged: _privacySaving
+                    ? null
+                    : (next) {
+                        if (next != null) onChanged(next);
+                      },
+                isDark: isDark,
+                scale: scale,
+                textColor: context.xnxColor('text'),
+                secondaryColor: context.xnxColor('text-secondary'),
+                mutedColor: context.xnxColor('text-muted'),
+              ),
+            ),
           ),
         ],
       ),
@@ -4165,362 +4178,6 @@ class _XaneoSettingsModalState
           style: TextStyle(
             fontSize: 12 * scale,
             color: const Color(0xFF059669),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-// ─── Кастомный выпадающий список (Dropdown) Xaneo ───────────────────────────
-
-class XaneoCustomDropdown extends StatefulWidget {
-  final String? value;
-  final List<(String, String)> options;
-  final ValueChanged<String>? onChanged;
-  final bool isDark;
-  final double scale;
-
-  const XaneoCustomDropdown({
-    super.key,
-    required this.value,
-    required this.options,
-    required this.onChanged,
-    required this.isDark,
-    required this.scale,
-  });
-
-  @override
-  State<XaneoCustomDropdown> createState() => _XaneoCustomDropdownState();
-}
-
-class _XaneoCustomDropdownState extends State<XaneoCustomDropdown> {
-  final LayerLink _layerLink = LayerLink();
-  OverlayEntry? _overlayEntry;
-  bool _isOpen = false;
-  bool _isHovered = false;
-
-  void _toggleDropdown() {
-    if (_isOpen) {
-      _closeDropdown();
-    } else {
-      _openDropdown();
-    }
-  }
-
-  void _openDropdown() {
-    final renderBox = context.findRenderObject() as RenderBox?;
-    if (renderBox == null) return;
-    final size = renderBox.size;
-
-    _overlayEntry = _createOverlayEntry(size);
-    Overlay.of(context).insert(_overlayEntry!);
-    setState(() => _isOpen = true);
-  }
-
-  void _closeDropdown() {
-    _overlayEntry?.remove();
-    _overlayEntry = null;
-    if (mounted) setState(() => _isOpen = false);
-  }
-
-  @override
-  void dispose() {
-    _overlayEntry?.remove();
-    super.dispose();
-  }
-
-  OverlayEntry _createOverlayEntry(Size buttonSize) {
-    final isDark = widget.isDark;
-    final scale = widget.scale;
-
-    return OverlayEntry(
-      builder: (context) => Stack(
-        children: [
-          Positioned.fill(
-            child: GestureDetector(
-              behavior: HitTestBehavior.translucent,
-              onTap: _closeDropdown,
-              onSecondaryTap: _closeDropdown,
-              child: Container(color: Colors.transparent),
-            ),
-          ),
-          CompositedTransformFollower(
-            link: _layerLink,
-            showWhenUnlinked: false,
-            targetAnchor: Alignment.bottomRight,
-            followerAnchor: Alignment.topRight,
-            offset: Offset(0, 4 * scale),
-            child: Material(
-              color: Colors.transparent,
-              child: _XaneoDropdownMenuOverlay(
-                options: widget.options,
-                selectedValue: widget.value,
-                isDark: isDark,
-                scale: scale,
-                minWidth: math.max(150 * scale, buttonSize.width),
-                onSelect: (val) {
-                  _closeDropdown();
-                  widget.onChanged?.call(val);
-                },
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final scale = widget.scale;
-    final isDark = widget.isDark;
-    final selectedOption = widget.options.firstWhere(
-      (o) => o.$1 == widget.value,
-      orElse: () => ('', '—'),
-    );
-
-    return CompositedTransformTarget(
-      link: _layerLink,
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        onEnter: (_) => setState(() => _isHovered = true),
-        onExit: (_) => setState(() => _isHovered = false),
-        child: GestureDetector(
-          onTap: widget.onChanged == null ? null : _toggleDropdown,
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 150),
-            padding: EdgeInsets.symmetric(
-              horizontal: 11 * scale,
-              vertical: 6 * scale,
-            ),
-            decoration: BoxDecoration(
-              color: _isOpen
-                  ? (isDark
-                        ? const Color(0xFF2563EB).withOpacity(0.18)
-                        : const Color(0xFF2563EB).withOpacity(0.1))
-                  : _isHovered
-                  ? (isDark
-                        ? Colors.white.withOpacity(0.09)
-                        : Colors.black.withOpacity(0.06))
-                  : (isDark
-                        ? Colors.white.withOpacity(0.05)
-                        : Colors.black.withOpacity(0.04)),
-              borderRadius: BorderRadius.circular(8 * scale),
-              border: Border.all(
-                color: _isOpen
-                    ? const Color(0xFF2563EB)
-                    : (_isHovered
-                          ? (isDark ? Colors.white30 : Colors.black38)
-                          : (isDark
-                                ? Colors.white.withOpacity(0.1)
-                                : Colors.black.withOpacity(0.08))),
-                width: _isOpen ? 1.5 : 1.0,
-              ),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  selectedOption.$2,
-                  style: TextStyle(
-                    fontSize: 12 * scale,
-                    fontWeight: FontWeight.w500,
-                    color: _isOpen
-                        ? const Color(0xFF2563EB)
-                        : (context.xnxColor("text") ?? (isDark ? Colors.white : Colors.black87)),
-                  ),
-                ),
-                SizedBox(width: 6 * scale),
-                AnimatedRotation(
-                  turns: _isOpen ? 0.5 : 0.0,
-                  duration: const Duration(milliseconds: 180),
-                  curve: Curves.easeInOut,
-                  child: Icon(
-                    Icons.keyboard_arrow_down_rounded,
-                    size: 16 * scale,
-                    color: _isOpen
-                        ? const Color(0xFF2563EB)
-                        : (context.xnxColor("text-muted") ?? (isDark ? Colors.white54 : Colors.black54)),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _XaneoDropdownMenuOverlay extends StatefulWidget {
-  final List<(String, String)> options;
-  final String? selectedValue;
-  final bool isDark;
-  final double scale;
-  final double minWidth;
-  final ValueChanged<String> onSelect;
-
-  const _XaneoDropdownMenuOverlay({
-    required this.options,
-    required this.selectedValue,
-    required this.isDark,
-    required this.scale,
-    required this.minWidth,
-    required this.onSelect,
-  });
-
-  @override
-  State<_XaneoDropdownMenuOverlay> createState() =>
-      __XaneoDropdownMenuOverlayState();
-}
-
-class __XaneoDropdownMenuOverlayState extends State<_XaneoDropdownMenuOverlay>
-    with SingleTickerProviderStateMixin {
-  late AnimationController _animController;
-  late Animation<double> _fadeAnim;
-  late Animation<double> _scaleAnim;
-
-  @override
-  void initState() {
-    super.initState();
-    _animController = AnimationController(
-      duration: const Duration(milliseconds: 150),
-      vsync: this,
-    );
-    _fadeAnim = CurvedAnimation(parent: _animController, curve: Curves.easeOut);
-    _scaleAnim = Tween<double>(begin: 0.95, end: 1.0).animate(
-      CurvedAnimation(parent: _animController, curve: Curves.easeOutCubic),
-    );
-    _animController.forward();
-  }
-
-  @override
-  void dispose() {
-    _animController.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final isDark = widget.isDark;
-    final scale = widget.scale;
-
-    final bgColor = isDark ? const Color(0xFF141417) : Colors.white;
-    final borderColor = isDark
-        ? const Color(0xFF27272A)
-        : const Color(0xFFE4E4E7);
-
-    return FadeTransition(
-      opacity: _fadeAnim,
-      child: ScaleTransition(
-        scale: _scaleAnim,
-        alignment: Alignment.topRight,
-        child: Container(
-          constraints: BoxConstraints(minWidth: widget.minWidth),
-          decoration: BoxDecoration(
-            color: bgColor,
-            borderRadius: BorderRadius.circular(10 * scale),
-            border: Border.all(color: borderColor, width: 1),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.black.withOpacity(isDark ? 0.5 : 0.12),
-                blurRadius: 18 * scale,
-                offset: Offset(0, 6 * scale),
-              ),
-            ],
-          ),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(10 * scale),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: widget.options.map((opt) {
-                final isSelected = opt.$1 == widget.selectedValue;
-                return _XaneoDropdownItemRow(
-                  label: opt.$2,
-                  isSelected: isSelected,
-                  isDark: isDark,
-                  scale: scale,
-                  onTap: () => widget.onSelect(opt.$1),
-                );
-              }).toList(),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _XaneoDropdownItemRow extends StatefulWidget {
-  final String label;
-  final bool isSelected;
-  final bool isDark;
-  final double scale;
-  final VoidCallback onTap;
-
-  const _XaneoDropdownItemRow({
-    required this.label,
-    required this.isSelected,
-    required this.isDark,
-    required this.scale,
-    required this.onTap,
-  });
-
-  @override
-  State<_XaneoDropdownItemRow> createState() => __XaneoDropdownItemRowState();
-}
-
-class __XaneoDropdownItemRowState extends State<_XaneoDropdownItemRow> {
-  bool _isHovered = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final isDark = widget.isDark;
-    final scale = widget.scale;
-
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _isHovered = true),
-      onExit: (_) => setState(() => _isHovered = false),
-      child: GestureDetector(
-        onTap: widget.onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 100),
-          padding: EdgeInsets.symmetric(
-            horizontal: 14 * scale,
-            vertical: 9 * scale,
-          ),
-          color: _isHovered
-              ? (isDark
-                    ? Colors.white.withOpacity(0.08)
-                    : Colors.black.withOpacity(0.05))
-              : Colors.transparent,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Text(
-                widget.label,
-                style: TextStyle(
-                  fontSize: 12.5 * scale,
-                  fontWeight: widget.isSelected
-                      ? FontWeight.w600
-                      : FontWeight.w400,
-                  color: widget.isSelected
-                      ? const Color(0xFF2563EB)
-                      : (context.xnxColor("text-secondary") ?? (isDark ? Colors.white70 : Colors.black87)),
-                ),
-              ),
-              if (widget.isSelected) ...[
-                SizedBox(width: 12 * scale),
-                Icon(
-                  Icons.check_rounded,
-                  size: 14 * scale,
-                  color: const Color(0xFF2563EB),
-                ),
-              ],
-            ],
           ),
         ),
       ),

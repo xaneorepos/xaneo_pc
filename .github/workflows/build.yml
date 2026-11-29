@@ -438,9 +438,10 @@ jobs:
       - name: List artifacts
         run: find artifacts -type f | sort
 
-      - name: Upload binaries to VirusTotal & Generate Report Table
+      - name: Prepare release notes and VirusTotal report
         env:
           VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
+          RELEASE_VERSION: ${{ inputs.version || (github.ref_type == 'tag' && github.ref_name) || '' }}
         run: |
           python3 scripts/virustotal_release.py artifacts release_dist release_body.md
 

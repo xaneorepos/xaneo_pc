@@ -1,7 +1,7 @@
 name: xaneo
 description: "Xaneo PC - Desktop application with onboarding"
 publish_to: 'none'
-version: 1.2.0+14
+version: 1.2.1+15
 
 environment:
   sdk: ^3.9.0
@@ -9,6 +9,8 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  xaneo_dropdown:
+    path: packages/xaneo_dropdown
   flutter_localizations:
     sdk: flutter
 

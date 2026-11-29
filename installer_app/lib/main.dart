@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:xaneo_dropdown/xaneo_dropdown.dart';
 import 'package:flutter/services.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:archive/archive_io.dart';
@@ -442,25 +443,20 @@ class _InstallerScreenState extends State<InstallerScreen> {
                   Text(t('title'), style: const TextStyle(fontFamily: _kFontFamily, color: Colors.white, fontSize: 14)),
                   const Spacer(),
                   if (!_installing)
-                    DropdownButton<String>(
+                    XaneoCustomDropdown<String>(
                       value: _lang,
-                      dropdownColor: const Color(0xFF2A2A2A),
-                      underline: const SizedBox(),
-                      icon: const Icon(Icons.language, color: Colors.white, size: 16),
-                      style: const TextStyle(fontFamily: _kFontFamily, color: Colors.white, fontSize: 12),
-                      items: const [
-                        DropdownMenuItem(value: 'en', child: Text('English', style: TextStyle(fontFamily: _kFontFamily))),
-                        DropdownMenuItem(value: 'ru', child: Text('Русский', style: TextStyle(fontFamily: _kFontFamily))),
-                        DropdownMenuItem(value: 'ar', child: Text('العربية', style: TextStyle(fontFamily: _kFontFamily))),
-                        DropdownMenuItem(value: 'es', child: Text('Español', style: TextStyle(fontFamily: _kFontFamily))),
-                        DropdownMenuItem(value: 'fr', child: Text('Français', style: TextStyle(fontFamily: _kFontFamily))),
-                        DropdownMenuItem(value: 'ja', child: Text('日本語', style: TextStyle(fontFamily: _kFontFamily))),
-                        DropdownMenuItem(value: 'ko', child: Text('한국어', style: TextStyle(fontFamily: _kFontFamily))),
-                        DropdownMenuItem(value: 'zh', child: Text('中文', style: TextStyle(fontFamily: _kFontFamily))),
+                      isDark: true,
+                      options: const [
+                        ('en', 'English'),
+                        ('ru', 'Русский'),
+                        ('ar', 'العربية'),
+                        ('es', 'Español'),
+                        ('fr', 'Français'),
+                        ('ja', '日本語'),
+                        ('ko', '한국어'),
+                        ('zh', '中文'),
                       ],
-                      onChanged: (v) {
-                        if (v != null) _setLang(v);
-                      },
+                      onChanged: _setLang,
                     ),
                   const SizedBox(width: 16),
                   TextButton.icon(

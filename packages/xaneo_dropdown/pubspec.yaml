@@ -1,0 +1,11 @@
+name: xaneo_dropdown
+description: Shared Xaneo desktop selection control.
+publish_to: none
+version: 1.0.0
+
+environment:
+  sdk: ^3.9.0
+
+dependencies:
+  flutter:
+    sdk: flutter

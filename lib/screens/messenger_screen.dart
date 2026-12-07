@@ -81,7 +81,6 @@ import '../services/webrtc/call_manager.dart';
 import '../services/webrtc/webrtc_signaling_service.dart';
 import 'webrtc/incoming_call_screen.dart';
 import 'webrtc/active_call_screen.dart';
-import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:window_manager/window_manager.dart';
 import '../services/notification_service.dart';
 import '../models/app_version_info.dart';
@@ -222,6 +221,10 @@ class _MessengerScreenState extends State<MessengerScreen> {
   final Map<String, _TypingState> _activeTypingUsers = {};
   Timer? _typingExpiryTimer;
   Timer? _typingTimer;
+  WebSocketService? _overlayTypingSocket;
+  String? _overlayTypingChatId;
+  bool _overlayTypingOwnSocket = false;
+  String? _webSocketChatId;
   Timer? _slowModeTimer;
   DateTime? _slowModeEndsAt;
   bool _isMeTyping = false;
@@ -308,18 +311,54 @@ class _MessengerScreenState extends State<MessengerScreen> {
       if (mounted) {
         context.read<CallManager>().addListener(_handleCallStateChanged);
 
-        // Listen to multi-window methods (for custom notification replies)
-        DesktopMultiWindow.setMethodHandler((
-          MethodCall call,
-          int fromWindowId,
-        ) async {
-          if (call.method == 'reply_message') {
+        if (!NotificationService.isCustomOverlaySupported()) return;
+        NotificationService.windowsNotifications.setMethodCallHandler((call) async {
+          if (!mounted) return null;
+          if (call.method == 'reply_typing') {
+            final data = call.arguments as Map;
+            await _setOverlayTyping(
+              data['chat_id']?.toString() ?? '',
+              data['is_typing'] == true,
+            );
+          } else if (call.method == 'reply_message') {
             final data = call.arguments as Map;
             final chatId = data['chat_id']?.toString() ?? '';
             final text = data['text']?.toString() ?? '';
-            _sendOverlayReply(chatId, text);
-          } else if (call.method == 'accept_call') {
+            return _sendOverlayReply(chatId, text);
+          } else if (call.method == 'open_notification_chat') {
+            final chatId = (call.arguments as Map)['chat_id'] as String?;
+            Map<String, dynamic>? findChat() {
+              return [..._chats, ..._archivedChats]
+                  .whereType<Map<String, dynamic>>()
+                  .where(
+                    (chat) => _areSameChat(
+                      (chat['chat_id'] ?? chat['id'])?.toString(),
+                      chatId,
+                    ),
+                  )
+                  .firstOrNull;
+            }
+            var chat = findChat();
+            if (chat == null) {
+              await _loadChats(silent: true);
+              if (!mounted) return null;
+              chat = findChat();
+            }
+            if (chat != null) _selectChat(chat);
+            await windowManager.show();
+            await windowManager.focus();
+          } else if (call.method == 'accept_call' ||
+              call.method == 'decline_call') {
             final callManager = context.read<CallManager>();
+            final callId = (call.arguments as Map)['call_id'];
+            if (callManager.state != CallState.incoming ||
+                callManager.activeCallId != callId) {
+              return null;
+            }
+            if (call.method == 'decline_call') {
+              callManager.rejectIncomingCall();
+              return null;
+            }
             await callManager.acceptIncomingCall();
             if (mounted) {
               Navigator.of(context).push(
@@ -330,9 +369,6 @@ class _MessengerScreenState extends State<MessengerScreen> {
               await windowManager.show();
               await windowManager.focus();
             }
-          } else if (call.method == 'decline_call') {
-            final callManager = context.read<CallManager>();
-            callManager.rejectIncomingCall();
           }
           return null;
         });
@@ -361,6 +397,10 @@ class _MessengerScreenState extends State<MessengerScreen> {
 
   @override
   void dispose() {
+    if (NotificationService.isCustomOverlaySupported()) {
+      NotificationService.windowsNotifications.setMethodCallHandler(null);
+      _stopOverlayTyping();
+    }
     _commentSummaryTimer?.cancel();
     _apiService.onSessionExpired = null;
     NotificationService().onMessagePush = null;
@@ -1300,16 +1340,95 @@ class _MessengerScreenState extends State<MessengerScreen> {
     );
   }
 
-  Future<void> _sendOverlayReply(
+  void _stopOverlayTyping() {
+    final socket = _overlayTypingSocket;
+    final ownSocket = _overlayTypingOwnSocket;
+    _overlayTypingSocket = null;
+    _overlayTypingChatId = null;
+    _overlayTypingOwnSocket = false;
+    if (socket == null) return;
+    if (ownSocket || !_isMeTyping) {
+      socket.sendMessage(_overlayTypingEvent(false));
+    }
+    if (ownSocket) unawaited(socket.disconnect());
+  }
+
+  Map<String, dynamic> _overlayTypingEvent(bool isTyping) => {
+    'type': 'typing',
+    'is_typing': isTyping,
+    'action': 'typing',
+  };
+
+  Future<void> _setOverlayTyping(String chatId, bool isTyping) async {
+    if (chatId.isEmpty || chatId == 'favorites' || chatId.startsWith('favorites_')) {
+      return;
+    }
+    if (!isTyping) {
+      if (_areSameChat(_overlayTypingChatId, chatId)) _stopOverlayTyping();
+      return;
+    }
+    final existing = _overlayTypingSocket;
+    if (existing != null && _areSameChat(_overlayTypingChatId, chatId)) {
+      if (existing.isConnected) {
+        existing.sendMessage(_overlayTypingEvent(true));
+        return;
+      }
+      if (_overlayTypingOwnSocket) return; // Authentication or connection is pending.
+    }
+    _stopOverlayTyping();
+    _overlayTypingChatId = chatId;
+    final chatSocket = _webSocketService;
+    if (chatSocket != null &&
+        chatSocket.isConnected &&
+        _areSameChat(_webSocketChatId, chatId)) {
+      _overlayTypingSocket = chatSocket;
+      chatSocket.sendMessage(_overlayTypingEvent(true));
+      return;
+    }
+    // Typing goes to the notification's chat, even if another chat is open.
+    late final WebSocketService socket;
+    socket = WebSocketService(
+      onMessageReceived: (_) {},
+      onDone: () {
+        if (identical(_overlayTypingSocket, socket)) _stopOverlayTyping();
+      },
+      onError: (_) {
+        if (identical(_overlayTypingSocket, socket)) _stopOverlayTyping();
+      },
+    );
+    _overlayTypingSocket = socket;
+    _overlayTypingOwnSocket = true;
+    try {
+      final token = await _apiService.getAccessToken();
+      if (!mounted || !identical(_overlayTypingSocket, socket)) return;
+      if (token == null || token.isEmpty) {
+        _stopOverlayTyping();
+        return;
+      }
+      await socket.connect(ApiService.getWebSocketUrl(chatId), accessToken: token);
+      if (!mounted || !identical(_overlayTypingSocket, socket)) {
+        await socket.disconnect();
+        return;
+      }
+      socket.sendMessage(_overlayTypingEvent(true));
+    } catch (error) {
+      if (identical(_overlayTypingSocket, socket)) _stopOverlayTyping();
+      debugPrint('Notification typing connection failed: $error');
+    }
+  }
+
+  Future<bool> _sendOverlayReply(
     String chatId,
     String plaintextToEncrypt,
   ) async {
+    plaintextToEncrypt = plaintextToEncrypt.trim();
+    if (chatId.isEmpty || plaintextToEncrypt.isEmpty) return false;
     final myUserId = _myId?.toString();
 
     // Find otherUser details for encryption from our chats list
     Map<String, dynamic>? targetChat;
-    for (var c in _chats) {
-      if (c['chat_id'] == chatId) {
+    for (final c in [..._chats, ..._archivedChats]) {
+      if (_areSameChat(c['chat_id']?.toString(), chatId)) {
         targetChat = c;
         break;
       }
@@ -1320,7 +1439,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
     String encryptedText = "";
     try {
       if (chatId.startsWith('favorites_') || chatId == 'favorites') {
-        if (myUserId == null) return;
+        if (myUserId == null) return false;
         encryptedText = await _cryptoService.encryptFavoritesMessage(
           plaintextToEncrypt,
           myUserId,
@@ -1331,10 +1450,10 @@ class _MessengerScreenState extends State<MessengerScreen> {
           chatId: chatId,
           refresh: true,
         );
-        if (peerPubKey == null) return;
+        if (peerPubKey == null) return false;
         if (peerPubKey == 'bot') {
           final chatKeyHex = await _getGroupChatKey(chatId);
-          if (chatKeyHex == null) return;
+          if (chatKeyHex == null) return false;
           encryptedText = await _cryptoService.encryptGroupMessage(
             plaintextToEncrypt,
             chatKeyHex,
@@ -1348,7 +1467,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
         }
       } else if (chatId.startsWith('group_') || chatId.startsWith('channel_')) {
         final chatKeyHex = await _getGroupChatKey(chatId);
-        if (chatKeyHex == null) return;
+        if (chatKeyHex == null) return false;
         encryptedText = await _cryptoService.encryptGroupMessage(
           plaintextToEncrypt,
           chatKeyHex,
@@ -1356,39 +1475,81 @@ class _MessengerScreenState extends State<MessengerScreen> {
       }
     } catch (e) {
       debugPrint("Overlay reply encryption failed: $e");
-      return;
+      return false;
     }
 
-    _sentPlaintexts[encryptedText] = plaintextToEncrypt;
-
-    bool sentViaWs = false;
-    if (_webSocketService != null &&
-        _webSocketService!.isConnected &&
-        _selectedChat?['chat_id'] == chatId) {
-      sentViaWs = _webSocketService!.sendMessage({
-        'type': 'encrypted_message',
-        'encrypted_text': encryptedText,
-      });
-    }
-
-    if (!sentViaWs) {
+    if (encryptedText.isEmpty || !mounted) return false;
+    final event = _encryptedMessageEvent(
+      chatId,
+      encryptedText,
+      -DateTime.now().microsecondsSinceEpoch,
+    );
+    final chatSocket = _webSocketService;
+    if (chatSocket != null &&
+        chatSocket.isConnected &&
+        _areSameChat(_webSocketChatId, chatId)) {
+      _sentPlaintexts[encryptedText] = plaintextToEncrypt;
+      if (chatSocket.sendMessage(event)) return true;
       _sentPlaintexts.remove(encryptedText);
-      final res = await _apiService.sendMessage(chatId, encryptedText);
-      if (res.success && res.data != null) {
-        final newMsg = res.data!;
-        final dynamic rawId = newMsg['id'];
-        final id = rawId is int ? rawId : (int.tryParse(rawId.toString()) ?? 0);
-        _decryptedMessages[id] = plaintextToEncrypt;
+    }
 
-        if (mounted && _selectedChat?['chat_id'] == chatId) {
-          setState(() {
-            _messages.insert(0, newMsg);
-            _messagesToAnimate.add(id);
-          });
-          _scrollToBottom();
-        }
-        _loadChats(silent: true);
+    if (await _sendBackgroundChatMessage(chatId, event)) {
+      if (mounted) unawaited(_loadChats(silent: true));
+      return true;
+    }
+    if (!mounted) return false;
+
+    final res = await _apiService.sendMessage(chatId, encryptedText);
+    if (!res.success) return false;
+    if (mounted && res.data != null) {
+      final newMsg = res.data!;
+      final id = int.tryParse(newMsg['id'].toString());
+
+      if (id != null &&
+          _isCurrentChat(chatId) &&
+          !_messages.any((msg) => msg['id'].toString() == id.toString())) {
+        _cacheAuthorProfileFromMsg(newMsg);
+        setState(() {
+          _decryptedMessages[id] = plaintextToEncrypt;
+          _messages.insert(0, newMsg);
+          _messagesToAnimate.add(id);
+        });
+        _scrollToBottom();
       }
+      unawaited(_loadChats(silent: true));
+    }
+    return true;
+  }
+
+  Map<String, dynamic> _encryptedMessageEvent(
+    String chatId,
+    String encryptedText,
+    int clientMessageId,
+  ) => {
+    'type': 'encrypted_message',
+    'encrypted_text': encryptedText,
+    if (chatId.startsWith('channel_'))
+      'client_message_id': clientMessageId.toString(),
+  };
+
+  Future<bool> _sendBackgroundChatMessage(
+    String chatId,
+    Map<String, dynamic> event,
+  ) async {
+    final socket = WebSocketService(onMessageReceived: (_) {});
+    try {
+      final token = await _apiService.getAccessToken();
+      if (!mounted || token == null || token.isEmpty) return false;
+      await socket.connect(
+        ApiService.getWebSocketUrl(chatId),
+        accessToken: token,
+      );
+      return mounted && socket.sendMessage(event);
+    } catch (error) {
+      debugPrint('Notification reply chat connection failed: $error');
+      return false;
+    } finally {
+      await socket.disconnect();
     }
   }
 
@@ -1423,10 +1584,10 @@ class _MessengerScreenState extends State<MessengerScreen> {
 
       if (newUnread > oldUnread) {
         final lastMsg = newChat['last_message'];
-        if (lastMsg == null) continue;
+        if (lastMsg is! Map<String, dynamic>) continue;
 
-        final encryptedText = lastMsg['encrypted_text'] as String?;
-        if (encryptedText == null || encryptedText.isEmpty) continue;
+        final encryptedText =
+            (lastMsg['encrypted_text'] ?? lastMsg['encrypted_content']) as String?;
 
         final otherUser = newChat['other_user'] as Map<String, dynamic>?;
         final senderName = otherUser != null
@@ -1440,43 +1601,27 @@ class _MessengerScreenState extends State<MessengerScreen> {
         final avatar = otherUser?['avatar']?.toString();
         final gradient = otherUser?['avatar_gradient']?.toString();
 
-        String body = "";
-        try {
-          body = await _decryptForChat(
-            encryptedText,
-            chatId,
-            otherUser,
-            message: lastMsg is Map ? Map<String, dynamic>.from(lastMsg) : null,
-          );
-        } catch (_) {
-          body =
-              (AppLocalizations.of(context)?.zashifrovannoeSoobschenie_ca35 ??
-              'Fallback');
-        }
-
-        if (body.startsWith('{')) {
+        final labels = AppLocalizations.of(context);
+        String body = labels?.novoeSoobschenie_1d49 ?? 'Новое сообщение';
+        if (encryptedText != null && encryptedText.isNotEmpty) {
           try {
-            final parsed = jsonDecode(body);
-            if (parsed['type'] == 'voice') {
-              body =
-                  (AppLocalizations.of(context)?.golosovoeSoobschenie_4a85 ??
-                  'Fallback');
-            } else if (parsed['type'] == 'video_message') {
-              body =
-                  (AppLocalizations.of(context)?.videosoobschenie_d687 ??
-                  'Fallback');
-            } else if (parsed['type'] == 'file') {
-              body = (AppLocalizations.of(context)?.fayl_826d ?? 'Fallback');
-            } else if (parsed['type'] == 'call') {
-              body = (AppLocalizations.of(context)?.zvonok_e8d5 ?? 'Fallback');
-            }
-          } catch (_) {}
+            body = await _decryptForChat(
+              encryptedText,
+              chatId,
+              otherUser,
+              message: lastMsg,
+            );
+          } catch (_) {
+            body = labels?.zashifrovannoeSoobschenie_ca35 ??
+                'Зашифрованное сообщение';
+          }
         }
 
         await NotificationService().showMessageNotification(
           chatId: chatId,
           title: xbPlainDisplayName(senderName.toString(), otherUser),
           body: body,
+          message: lastMsg,
           avatar: avatar,
           gradient: gradient,
         );
@@ -1521,6 +1666,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
   }
 
   Future<void> _connectWebSocket(String chatId) async {
+    _webSocketChatId = null;
     await _webSocketService?.disconnect();
 
     final token = await _apiService.getAccessToken();
@@ -1554,6 +1700,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
         }
       },
     );
+    _webSocketChatId = chatId;
 
     try {
       await _webSocketService!.connect(wsUrl, accessToken: token);
@@ -1961,32 +2108,12 @@ class _MessengerScreenState extends State<MessengerScreen> {
                   'Новое сообщение');
             }
 
-            if (body.startsWith('{')) {
-              try {
-                final parsed = jsonDecode(body);
-                if (parsed['type'] == 'voice') {
-                  body =
-                      (AppLocalizations.of(
-                        context,
-                      )?.golosovoeSoobschenie_4a85 ??
-                      'Голосовое сообщение');
-                } else if (parsed['type'] == 'video_message') {
-                  body =
-                      (AppLocalizations.of(context)?.videosoobschenie_d687 ??
-                      'Видеосообщение');
-                } else if (parsed['type'] == 'file') {
-                  body = (AppLocalizations.of(context)?.fayl_826d ?? 'Файл');
-                } else if (parsed['type'] == 'call') {
-                  body =
-                      (AppLocalizations.of(context)?.zvonok_e8d5 ?? 'Звонок');
-                }
-              } catch (_) {}
-            }
-
             NotificationService().showMessageNotification(
               chatId: msgChatId,
               title: xbPlainDisplayName(senderName.toString(), xbMessagePerson(data) ?? otherUser),
               body: body,
+              message: data,
+              eventType: type,
               avatar: avatar,
               gradient: gradient,
             );
@@ -2258,6 +2385,11 @@ class _MessengerScreenState extends State<MessengerScreen> {
   void _sendTypingStatus(bool isTyping, String action) {
     if (_webSocketService != null && _webSocketService!.isConnected) {
       _isMeTyping = isTyping;
+      if (!isTyping &&
+          action == 'typing' &&
+          identical(_webSocketService, _overlayTypingSocket)) {
+        return;
+      }
       _webSocketService!.sendMessage({
         'type': 'typing',
         'is_typing': isTyping,
@@ -4406,9 +4538,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
     if (_webSocketService != null && _webSocketService!.isConnected &&
         (_selectedChat?['chat_id'] ?? _selectedChat?['id'])?.toString() == chatId) {
       sentViaWs = _webSocketService!.sendMessage({
-        'type': 'encrypted_message',
-        'encrypted_text': encryptedText,
-        if (chatId.startsWith('channel_')) 'client_message_id': tempId.toString(),
+        ..._encryptedMessageEvent(chatId, encryptedText, tempId),
         if (linkPreview != null) 'link_preview': linkPreview,
         // Все вложения несут полный descriptor в images, как mobile/web.
         // Для обычного файла дополнительно сохраняем file_id, чтобы бэк связал
@@ -10169,8 +10299,10 @@ class _MessengerScreenState extends State<MessengerScreen> {
     final authorKey =
         msg['author_username']?.toString() ??
         msg['author_id']?.toString() ??
+        msg['sender_id']?.toString() ??
         '';
-    final authorProfile = _msgAuthorProfiles[authorKey];
+    final authorProfile = _msgAuthorProfiles[authorKey] ??
+        _msgAuthorProfiles[(msg['author_id'] ?? msg['sender_id'])?.toString()];
     final authorFirstName =
         authorProfile?['first_name']?.toString() ??
         msg['author_first_name']?.toString() ??
@@ -12639,12 +12771,14 @@ class _MessengerScreenState extends State<MessengerScreen> {
     );
   }
 
+  static const _composerMaxWidth = 520.0;
+
   Widget _buildMessageInput(bool isDark, double scale) {
     return DraftLinkPreviewComposer(
       preview: _draftLinkPreview, textController: _messageController, scope: _draftPreviewScope,
       foreground: context.xnxColor('text') ?? (isDark ? Colors.white : Colors.black87),
       background: context.xnxColor('surface') ?? (isDark ? const Color(0xFF191D21) : Colors.white),
-      maxPreviewWidth: 600 * scale,
+      maxPreviewWidth: _composerMaxWidth * scale,
       previewHorizontalPadding: 16,
       child: _buildMessageInputBody(isDark, scale),
     );
@@ -12652,6 +12786,12 @@ class _MessengerScreenState extends State<MessengerScreen> {
 
   Widget _buildMessageInputBody(bool isDark, double scale) {
     final l10n = AppLocalizations.of(context);
+    final composerRadius = BorderRadius.circular(22 * scale);
+    final composerIconStyle = IconButton.styleFrom(
+      minimumSize: Size.square(36 * scale),
+      padding: EdgeInsets.zero,
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+    );
     final showRecordTooltip =
         _isHoveringRecordButton && !_showSendButton && !_isRecording;
 
@@ -12822,8 +12962,8 @@ class _MessengerScreenState extends State<MessengerScreen> {
 
     return Center(
       child: Container(
-        constraints: BoxConstraints(maxWidth: 600 * scale),
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        constraints: BoxConstraints(maxWidth: _composerMaxWidth * scale),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
         decoration: BoxDecoration(color: Colors.transparent),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -12841,20 +12981,20 @@ class _MessengerScreenState extends State<MessengerScreen> {
               alignment: Alignment.center,
               children: [
                 ClipRRect(
-                  borderRadius: BorderRadius.circular(28),
+                  borderRadius: composerRadius,
                   child: BackdropFilter(
                     filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
                     child: Container(
                       key: _composerBarKey,
                       padding: const EdgeInsets.symmetric(
                         horizontal: 8,
-                        vertical: 4,
+                        vertical: 3,
                       ),
                       decoration: BoxDecoration(
                         color: isDark
                             ? Colors.white.withOpacity(0.06)
                             : Colors.black.withOpacity(0.03),
-                        borderRadius: BorderRadius.circular(28),
+                        borderRadius: composerRadius,
                         border: Border.all(
                           color: isDark
                               ? Colors.white.withOpacity(0.12)
@@ -12911,23 +13051,25 @@ class _MessengerScreenState extends State<MessengerScreen> {
                             // Emoji button on the left
                             IconButton(
                               key: _emojiButtonKey,
+                              style: composerIconStyle,
                               icon: FaIcon(
                                 FontAwesomeIcons.faceSmile,
                                 color:
                                     context.xnxColor("text-secondary") ??
                                     (isDark ? Colors.white70 : Colors.black54),
-                                size: 20,
+                                size: 17 * scale,
                               ),
                               tooltip: l10n?.emoji ?? 'Эмодзи',
                               onPressed: () => _openMessageEmojiPanel(isDark),
                             ),
                             if (FeatureFlags.xbSubscriptionEnabled)
                               IconButton(
+                                style: composerIconStyle,
                                 tooltip: 'Редактор Markdown',
                                 onPressed: _openXbMarkdownComposer,
                                 icon: Icon(
                                   Icons.code_rounded,
-                                  size: 20,
+                                  size: 17 * scale,
                                   color: context.xnxColor('text-secondary') ??
                                       (isDark ? Colors.white70 : Colors.black54),
                                 ),
@@ -13141,6 +13283,7 @@ class _MessengerScreenState extends State<MessengerScreen> {
                                   );
                                 },
                                 decoration: InputDecoration(
+                                  isDense: true,
                                   hintText:
                                       _xbChatStyle?.text('input_placeholder') ?? l10n?.typeMessage ??
                                       'Написать сообщение...',
@@ -13153,11 +13296,11 @@ class _MessengerScreenState extends State<MessengerScreen> {
                                   border: InputBorder.none,
                                   focusedBorder: InputBorder.none,
                                   enabledBorder: InputBorder.none,
-                                  contentPadding: const EdgeInsets.only(
+                                  contentPadding: EdgeInsets.only(
                                     left: 4,
                                     right: 8,
-                                    top: 12,
-                                    bottom: 12,
+                                    top: 7 * scale,
+                                    bottom: 7 * scale,
                                   ),
                                   filled: true,
                                   fillColor: Colors.transparent,

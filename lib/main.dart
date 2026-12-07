@@ -29,8 +29,6 @@ import 'services/webrtc/webrtc_signaling_service.dart';
 import 'services/webrtc/call_manager.dart';
 
 import 'package:shared_preferences/shared_preferences.dart';
-import 'dart:convert';
-import 'screens/notification_overlay_screen.dart';
 import 'services/notification_service.dart';
 import 'services/system_tray_service.dart';
 
@@ -46,20 +44,6 @@ void main(List<String> args) async {
   PaintingBinding.instance.imageCache
     ..maximumSize = 300
     ..maximumSizeBytes = 48 << 20;
-
-  if (args.firstOrNull == 'multi_window') {
-    final windowId = int.parse(args[1]);
-    final arguments = args[2].isEmpty
-        ? const <String, dynamic>{}
-        : jsonDecode(args[2]) as Map<String, dynamic>;
-    runApp(
-      ChangeNotifierProvider(
-        create: (_) => ThemeProvider(),
-        child: NotificationOverlayApp(windowId: windowId, arguments: arguments),
-      ),
-    );
-    return;
-  }
 
   // Single instance check: if another instance is already running, focus it and exit.
   final isPrimary = await _ensureSingleInstance();
@@ -375,26 +359,6 @@ class MyHttpOverrides extends HttpOverrides {
       ..userAgent = 'XaneoPC/1.0 xaneo-app'
       ..findProxy = findProxyForConfiguredBackend
       ..badCertificateCallback = validateSslCertificate;
-  }
-}
-
-class NotificationOverlayApp extends StatelessWidget {
-  final int windowId;
-  final Map<String, dynamic> arguments;
-
-  const NotificationOverlayApp({
-    super.key,
-    required this.windowId,
-    required this.arguments,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
-      debugShowCheckedModeBanner: false,
-      theme: context.watch<ThemeProvider>().themeData,
-      home: NotificationOverlayScreen(windowId: windowId, arguments: arguments),
-    );
   }
 }
 

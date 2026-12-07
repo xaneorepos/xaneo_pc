@@ -148,6 +148,9 @@ class CallManager extends ChangeNotifier {
 
     _startRingtone();
     notifyListeners();
+    if (NotificationService.isCustomOverlaySupported()) {
+      unawaited(_showIncomingNotification());
+    }
   }
 
   void _handleGroupCallOfferSent(Map<String, dynamic> data) {
@@ -162,8 +165,9 @@ class CallManager extends ChangeNotifier {
   }
 
   void _handleGroupCallEnded(Map<String, dynamic> data) {
-    _groupParticipants.clear();
-    _cleanup();
+    if (_isGroupCall && _matchesActiveCall(data, 'group_call_id')) {
+      _cleanup();
+    }
   }
 
   void _handleGroupParticipantJoined(Map<String, dynamic> data) {
@@ -253,6 +257,9 @@ class CallManager extends ChangeNotifier {
     _stopRingtone();
     _state = CallState.connected;
     notifyListeners();
+    if (NotificationService.isCustomOverlaySupported()) {
+      unawaited(NotificationService().dismissCallNotification());
+    }
 
     // 1. Отвечаем по WebSocket
     if (_isGroupCall) {
@@ -266,7 +273,9 @@ class CallManager extends ChangeNotifier {
       await _connectToLiveKit(callId);
     } catch (e) {
       debugPrint('CallManager: accept error: $e');
-      hangUp(reason: 'Ошибка подключения к LiveKit');
+      if (_activeCallId == callId) {
+        hangUp(reason: 'Ошибка подключения к LiveKit');
+      }
     }
   }
 
@@ -318,7 +327,6 @@ class CallManager extends ChangeNotifier {
       rejectIncomingCall();
       return;
     }
-    _cleanup();
   }
 
   /// Завершить текущий звонок (сброс)
@@ -370,7 +378,9 @@ class CallManager extends ChangeNotifier {
   }
 
   void _handleCallOfferSent(Map<String, dynamic> data) {
-    if (_state != CallState.outgoing) return;
+    if (_state != CallState.outgoing || _isGroupCall || _activeCallId != null) {
+      return;
+    }
     _activeCallId = data['call_id']?.toString();
 
     // Подключаемся к LiveKit комнате сразу и ждем собеседника
@@ -380,17 +390,16 @@ class CallManager extends ChangeNotifier {
   }
 
   void _handleIncomingCall(Map<String, dynamic> data) {
+    final callId = data['call_id']?.toString();
+    if (callId == null || callId.isEmpty || callId == _activeCallId) return;
+
     if (_state != CallState.idle) {
-      // Занято
-      final callId = data['call_id']?.toString();
-      if (callId != null) {
-        _signalingService.rejectCall(callId, reason: 'Линия занята');
-      }
+      _signalingService.rejectCall(callId, reason: 'Линия занята');
       return;
     }
 
     _state = CallState.incoming;
-    _activeCallId = data['call_id']?.toString();
+    _activeCallId = callId;
     _targetUserId = data['caller_id']?.toString();
     _targetName =
         data['caller_first_name']?.toString() ??
@@ -404,17 +413,23 @@ class CallManager extends ChangeNotifier {
     _startRingtone();
     notifyListeners();
 
-    windowManager.isFocused().then((isFocused) {
-      if (!isFocused) {
-        NotificationService().showCallNotification(
-          callId: _activeCallId ?? '',
-          callerName: _targetName ?? 'Пользователь',
-          callType: _callType,
-          avatar: _targetAvatar,
-          gradient: _targetGradient,
-        );
-      }
-    });
+    unawaited(_showIncomingNotification());
+  }
+
+  Future<void> _showIncomingNotification() async {
+    final callId = _activeCallId;
+    if (callId == null) return;
+    final focused = await windowManager.isFocused();
+    if (focused || _state != CallState.incoming || _activeCallId != callId) {
+      return;
+    }
+    await NotificationService().showCallNotification(
+      callId: callId,
+      callerName: _targetName ?? 'Пользователь',
+      callType: _callType,
+      avatar: _targetAvatar,
+      gradient: _targetGradient,
+    );
   }
 
   /// Wake the existing incoming-call UI from the direct notification socket.
@@ -424,24 +439,32 @@ class CallManager extends ChangeNotifier {
   }
 
   void _handleCallAnswered(Map<String, dynamic> data) {
-    if (_state != CallState.outgoing) return;
+    if (_state != CallState.outgoing || !_matchesActiveCall(data)) return;
     _stopRingtone();
     _state = CallState.connected;
     notifyListeners();
   }
 
   void _handleCallRejected(Map<String, dynamic> data) {
-    _cleanup();
+    if (!_isGroupCall && _matchesActiveCall(data)) _cleanup();
   }
 
   void _handleCallEnded(Map<String, dynamic> data) {
-    _cleanup();
+    if (!_isGroupCall && _matchesActiveCall(data)) _cleanup();
   }
 
   void _handleCallAnsweredElsewhere(Map<String, dynamic> data) {
-    if (_state == CallState.connected) return;
-    _cleanup();
+    if (_state == CallState.incoming &&
+        !_isGroupCall &&
+        _matchesActiveCall(data)) {
+      _cleanup();
+    }
   }
+
+  bool _matchesActiveCall(
+    Map<String, dynamic> data, [
+    String key = 'call_id',
+  ]) => _activeCallId != null && data[key]?.toString() == _activeCallId;
 
   // ==================== LIVEKIT ПОДКЛЮЧЕНИЕ ====================
 
@@ -449,6 +472,7 @@ class CallManager extends ChangeNotifier {
     try {
       // 1. Получаем токен с бэка через наш ApiService
       final response = await _apiService.getLiveKitToken(roomName);
+      if (_activeCallId != roomName) return;
 
       if (!response.success || response.data == null) {
         throw Exception(response.error ?? 'Не удалось получить LiveKit токен');
@@ -473,8 +497,9 @@ class CallManager extends ChangeNotifier {
         }
       }
       // 2. Создаем комнату
-      _room = Room();
-      _roomListener = _room!.createListener();
+      final room = Room();
+      _room = room;
+      _roomListener = room.createListener();
 
       // Слушаем появление удаленных треков
       _roomListener!.on<TrackSubscribedEvent>((event) {
@@ -500,27 +525,35 @@ class CallManager extends ChangeNotifier {
       });
 
       // 3. Подключаемся
-      await _room!.connect(
+      await room.connect(
         lkUrl,
         token,
         connectOptions: const ConnectOptions(autoSubscribe: true),
       );
+      if (!identical(_room, room)) {
+        await room.disconnect();
+        return;
+      }
 
       // 4. Публикуем микрофон
-      await _room!.localParticipant?.setMicrophoneEnabled(true);
+      await room.localParticipant?.setMicrophoneEnabled(!_isMicrophoneMuted);
+      if (!identical(_room, room)) return;
 
       // 5. Публикуем камеру, если видеозвонок
       if (_callType == 'video') {
-        await _room!.localParticipant?.setCameraEnabled(true);
+        await room.localParticipant?.setCameraEnabled(!_isCameraOff);
+        if (!identical(_room, room)) return;
         _localVideoTrack =
-            _room!.localParticipant?.videoTrackPublications.firstOrNull?.track
+            room.localParticipant?.videoTrackPublications.firstOrNull?.track
                 as VideoTrack?;
       }
 
       notifyListeners();
     } catch (e) {
       debugPrint('CallManager: LiveKit connection error: $e');
-      hangUp(reason: 'Ошибка подключения к комнате');
+      if (_activeCallId == roomName) {
+        hangUp(reason: 'Ошибка подключения к комнате');
+      }
     }
   }
 

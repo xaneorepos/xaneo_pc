@@ -1,8 +1,40 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:xaneo/models/xnx_theme.dart';
+import 'package:xaneo/utils/windows_notification_palette.dart';
 
 void main() {
+  test('Windows notifications use the active XNX colors and appearance', () {
+    final theme = XnxTheme.parse('''
+{
+  schemes = {
+    dark = { colors = { surface = "#161628"; text = "#fafafa"; }; };
+    light = { colors = {
+      surface = "#fff8ef"; text = "#271525"; accent = "#553388";
+      bg-secondary = "rgba(0, 0, 0, 0.5)";
+    }; };
+  };
+}
+''');
+    final dark = windowsNotificationPalette(dark: true, theme: theme);
+    final light = windowsNotificationPalette(dark: false, theme: theme);
+    expect(dark['surface'], 0x161628);
+    expect(dark['logo'], 0xffffff);
+    expect(light['surface'], 0xfff8ef);
+    expect(light['logo'], 0x271525);
+    expect(light['accent'], 0x553388);
+    expect(
+      light['entry'],
+      Color.alphaBlend(
+            const Color(0x80000000),
+            const Color(0xfffff8ef),
+          ).toARGB32() &
+          0x00ffffff,
+    );
+    expect(windowsNotificationPalette(dark: false)['surface'], 0xfafafd);
+    expect(windowsNotificationPalette(dark: true)['surface'], 0x17191e);
+  });
+
   test('parses dark and light colors independently', () {
     final theme = XnxTheme.parse('''
 # portable theme
@@ -117,7 +149,8 @@ void main() {
   });
 
   test('custom font remains selectable after choosing a bundled font', () {
-    const url = 'https://fonts.googleapis.com/css2?family=Ubuntu:wght@700&display=swap';
+    const url =
+        'https://fonts.googleapis.com/css2?family=Ubuntu:wght@700&display=swap';
     final imported = XnxTheme.parse('''
 {
   colors = { bg = "#141414"; text = "#ffffff"; };

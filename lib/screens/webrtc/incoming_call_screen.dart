@@ -37,11 +37,12 @@ class _IncomingCallDialogState extends State<IncomingCallDialog> with SingleTick
     final callManager = Provider.of<CallManager>(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
-    // Auto-pop only if the call is ended (state is idle)
-    if (callManager.state == CallState.idle) {
+    // The Windows notification can act on the call while this dialog is open.
+    if (callManager.state != CallState.incoming) {
+      final route = ModalRoute.of(context);
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (Navigator.of(context).canPop()) {
-          Navigator.of(context).pop();
+        if (mounted && route != null && route.isActive) {
+          Navigator.of(context).removeRoute(route);
         }
       });
       return const SizedBox.shrink();

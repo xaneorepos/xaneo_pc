@@ -12,6 +12,7 @@ import '../providers/locale_provider.dart';
 import '../providers/appearance_provider.dart';
 import '../models/message_color_presets.dart';
 import '../services/api_service.dart';
+import '../services/notification_service.dart';
 import '../services/privacy_settings_state.dart';
 import '../services/account_service.dart';
 import '../services/update_service.dart';
@@ -329,6 +330,7 @@ class _XaneoSettingsModalState
 
   // ── Notifications ─────────────────────────────────────────────────────────
   bool _notificationsEnabled = true;
+  bool? _useCustomNotifications;
   bool _soundEnabled = true;
 
   // ── Energy ────────────────────────────────────────────────────────────────
@@ -874,6 +876,11 @@ class _XaneoSettingsModalState
         _dynamicVersion = v;
         _dynamicBuildNumber = b;
         _notificationsEnabled = prefs.getBool('settings_notifications') ?? true;
+        if (NotificationService.isCustomOverlaySupported()) {
+          _useCustomNotifications =
+              prefs.getBool(NotificationService.customNotificationsPreference) ??
+              true;
+        }
         _soundEnabled = prefs.getBool('settings_sound') ?? true;
         _fontSize = prefs.getDouble('settings_font_size') ?? 15.0;
         _reducedMotion = prefs.getBool('settings_reduced_motion') ?? false;
@@ -3238,6 +3245,8 @@ class _XaneoSettingsModalState
 
   Widget _buildNotifications(bool isDark, double scale) {
     final l10n = AppLocalizations.of(context);
+    final customNotifications = _useCustomNotifications;
+    final isRussian = Localizations.localeOf(context).languageCode == 'ru';
     return Column(
       children: [
         _switchRow(
@@ -3251,6 +3260,27 @@ class _XaneoSettingsModalState
             _savePrefs();
           },
         ),
+        if (NotificationService.isCustomOverlaySupported() &&
+            customNotifications != null) ...[
+          SizedBox(height: 12 * scale),
+          _switchRow(
+            label: isRussian ? 'Уведомления Xaneo' : 'Xaneo notifications',
+            description: isRussian
+                ? 'Выключите, чтобы использовать системные уведомления Windows'
+                : 'Turn off to use system notifications from Windows',
+            value: customNotifications,
+            isDark: isDark,
+            scale: scale,
+            onChanged: (value) async {
+              setState(() => _useCustomNotifications = value);
+              final prefs = await SharedPreferences.getInstance();
+              await prefs.setBool(
+                NotificationService.customNotificationsPreference,
+                value,
+              );
+            },
+          ),
+        ],
         SizedBox(height: 12 * scale),
         _switchRow(
           label: l10n?.sound ?? 'Звук',

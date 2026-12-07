@@ -2,15 +2,82 @@ import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:xaneo/l10n/app_localizations.dart';
 import 'package:xaneo/providers/scale_provider.dart';
 import 'package:xaneo/providers/theme_provider.dart';
 import 'package:xaneo/services/api_service.dart';
+import 'package:xaneo/services/notification_service.dart';
 import 'package:xaneo/widgets/xaneo_settings_modal.dart';
 import 'package:xaneo/widgets/xb_subscription_modal.dart';
 
 void main() {
+  testWidgets('Windows notification mode is exposed in the active settings', (
+    tester,
+  ) async {
+    PackageInfo.setMockInitialValues(
+      appName: 'Xaneo',
+      packageName: 'xaneo',
+      version: '1.0.0',
+      buildNumber: '1',
+      buildSignature: '',
+    );
+    SharedPreferences.setMockInitialValues({
+      NotificationService.customNotificationsPreference: false,
+    });
+    FlutterSecureStorage.setMockInitialValues({});
+    await tester.binding.setSurfaceSize(const Size(1024, 850));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider(create: (_) => ScaleProvider()),
+          ChangeNotifierProvider(create: (_) => ThemeProvider()),
+        ],
+        child: MaterialApp(
+          locale: const Locale('ru'),
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: XaneoSettingsModal(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final notifications = find.text('Уведомления');
+    await tester.ensureVisible(notifications.first);
+    await tester.pumpAndSettle();
+    await tester.tap(notifications.first);
+    await tester.pumpAndSettle();
+
+    final label = find.text('Уведомления Xaneo');
+    if (!NotificationService.isCustomOverlaySupported()) {
+      expect(label, findsNothing);
+      return;
+    }
+
+    final toggle = find.widgetWithText(Row, 'Уведомления Xaneo').last;
+    final switchFinder = find.descendant(
+      of: toggle,
+      matching: find.byType(Switch),
+    );
+    expect(tester.widget<Switch>(switchFinder).value, isFalse);
+    await tester.tap(switchFinder);
+    await tester.pumpAndSettle();
+    final prefs = await SharedPreferences.getInstance();
+    expect(
+      prefs.getBool(NotificationService.customNotificationsPreference),
+      isTrue,
+    );
+    await tester.tap(switchFinder);
+    await tester.pumpAndSettle();
+    expect(
+      prefs.getBool(NotificationService.customNotificationsPreference),
+      isFalse,
+    );
+  });
+
   testWidgets('appearance has a stable settings entry and unlocks in place', (
     tester,
   ) async {

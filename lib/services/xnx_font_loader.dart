@@ -10,7 +10,11 @@ import '../models/xnx_theme.dart';
 /// Downloads a font referenced by XNX and registers its files with Flutter.
 class XnxFontLoader {
   static final Map<String, Future<String>> _pending = {};
+  static final Map<String, List<String>> _loadedFiles = {};
   static const _maxFontBytes = 5 * 1024 * 1024;
+
+  static List<String> filesFor(String family) =>
+      _loadedFiles[family] ?? const [];
 
   static Future<String?> load(XnxTheme theme) async {
     final source = theme.fontUrl;
@@ -46,7 +50,9 @@ class XnxFontLoader {
         uri.host == 'localhost' ||
         uri.host.endsWith('.local') ||
         InternetAddress.tryParse(uri.host) != null) {
-      throw const FormatException('Адрес шрифта должен быть публичным HTTPS URL');
+      throw const FormatException(
+        'Адрес шрифта должен быть публичным HTTPS URL',
+      );
     }
     return uri;
   }
@@ -84,18 +90,22 @@ class XnxFontLoader {
           fonts = [first];
         } else {
           final css = utf8.decode(first);
-          final matches = RegExp(r'''url\(\s*['"]?([^'"\)]+)['"]?\s*\)''')
-              .allMatches(css);
+          final matches = RegExp(
+            r'''url\(\s*['"]?([^'"\)]+)['"]?\s*\)''',
+          ).allMatches(css);
           for (final match in matches) {
             final fontUri = _secureUri(uri.resolve(match.group(1)!).toString());
-            if (RegExp(r'\.(ttf|otf)$', caseSensitive: false)
-                .hasMatch(fontUri.path)) {
+            if (RegExp(
+              r'\.(ttf|otf)$',
+              caseSensitive: false,
+            ).hasMatch(fontUri.path)) {
               if (!urls.contains(fontUri)) urls.add(fontUri);
             }
           }
           if (urls.isEmpty) {
             throw const FormatException(
-                'CSS шрифта не содержит TTF/OTF. WOFF2 не поддерживается Flutter.');
+              'CSS шрифта не содержит TTF/OTF. WOFF2 не поддерживается Flutter.',
+            );
           }
           if (urls.length > 8) {
             throw const FormatException('Слишком много файлов шрифта в CSS');
@@ -113,7 +123,9 @@ class XnxFontLoader {
       }
       await directory.create(recursive: true);
       for (var i = 0; i < fonts.length; i++) {
-        await File('${directory.path}/$i.ttf').writeAsBytes(fonts[i], flush: true);
+        await File(
+          '${directory.path}/$i.ttf',
+        ).writeAsBytes(fonts[i], flush: true);
       }
       await manifest.writeAsString('${fonts.length}', flush: true);
     }
@@ -125,6 +137,9 @@ class XnxFontLoader {
       loader.addFont(Future.value(ByteData.sublistView(bytes)));
     }
     await loader.load();
+    _loadedFiles[alias] = List.unmodifiable([
+      for (var i = 0; i < fonts.length; i++) '${directory.path}/$i.ttf',
+    ]);
     return alias;
   }
 
@@ -134,11 +149,15 @@ class XnxFontLoader {
           ascii.decode(bytes.sublist(0, 4), allowInvalid: true) == 'OTTO');
 
   static Future<Uint8List> _fetch(HttpClient client, Uri uri, int limit) async {
-    final request = await client.getUrl(uri).timeout(const Duration(seconds: 15));
+    final request = await client
+        .getUrl(uri)
+        .timeout(const Duration(seconds: 15));
     request.headers.set(HttpHeaders.userAgentHeader, 'Mozilla/4.0');
     final response = await request.close().timeout(const Duration(seconds: 15));
     if (response.statusCode != HttpStatus.ok) {
-      throw HttpException('Не удалось загрузить шрифт: HTTP ${response.statusCode}');
+      throw HttpException(
+        'Не удалось загрузить шрифт: HTTP ${response.statusCode}',
+      );
     }
     final builder = BytesBuilder(copy: false);
     await for (final chunk in response.timeout(const Duration(seconds: 15))) {

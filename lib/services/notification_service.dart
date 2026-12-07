@@ -4,26 +4,32 @@ import 'dart:io';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show rootBundle;
+import 'package:flutter/services.dart' show MethodChannel, rootBundle;
+import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:provider/provider.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:local_notifier/local_notifier.dart';
-import 'package:desktop_multi_window/desktop_multi_window.dart';
-import 'package:screen_retriever/screen_retriever.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'package:xaneo/main.dart';
-import 'package:xaneo/providers/playback_provider.dart';
+import 'package:xaneo/providers/theme_provider.dart';
 import 'package:xaneo/services/webrtc/call_manager.dart';
 import 'package:xaneo/screens/webrtc/active_call_screen.dart';
-import 'package:xaneo/utils/win32_overlay_helper.dart';
 import 'package:xaneo/models/message_color_presets.dart';
+import 'package:xaneo/utils/notification_message_type.dart';
+import 'package:xaneo/utils/windows_notification_palette.dart';
+import 'package:xaneo/services/xnx_font_loader.dart';
 import 'api_service.dart';
 import '../l10n/app_localizations.dart';
 
 class NotificationService {
+  static const customNotificationsPreference = 'use_custom_notifications';
+  static const windowsNotifications = MethodChannel(
+    'xaneo/windows_notification',
+  );
+
   static final NotificationService _instance = NotificationService._internal();
   factory NotificationService() => _instance;
   NotificationService._internal();
@@ -31,11 +37,13 @@ class NotificationService {
   bool _initialized = false;
   String? _lastNotifiedChatId;
   String? _lastNotifiedBody;
+  String? _lastNotifiedMessageId;
   DateTime? _lastNotifiedTime;
 
   LocalNotification? _activeCallNotification;
-  int? _activeCallOverlayWindowId;
-  int? _overlayWindowId;
+  String? _activeOverlayCallId;
+  Future<void> _overlayOperations = Future<void>.value();
+  Map<String, dynamic>? _pendingOverlayMessage;
   CallManager? _callManager;
   Future<void> Function()? onMessagePush;
   WebSocket? _pushSocket;
@@ -45,9 +53,13 @@ class NotificationService {
   bool sendCallAnswer(String callId) {
     final socket = _pushSocket;
     if (socket == null || socket.readyState != WebSocket.open) return false;
-    socket.add(jsonEncode({
-      'type': 'call_answer', 'call_id': callId, 'answer': 'livekit',
-    }));
+    socket.add(
+      jsonEncode({
+        'type': 'call_answer',
+        'call_id': callId,
+        'answer': 'livekit',
+      }),
+    );
     return true;
   }
 
@@ -87,15 +99,20 @@ class NotificationService {
         final api = Uri.parse(ApiService.baseUrl);
         final uri = api.replace(
           scheme: api.scheme == 'https' ? 'wss' : 'ws',
-          path: '/ws/notifications/', query: '', fragment: '',
+          path: '/ws/notifications/',
+          query: '',
+          fragment: '',
         );
-        final socket = await WebSocket.connect(uri.toString(),
+        final socket = await WebSocket.connect(
+          uri.toString(),
           headers: {'Authorization': 'Bearer $token'},
         ).timeout(const Duration(seconds: 10));
         _pushSocket = socket;
         socket.pingInterval = const Duration(minutes: 3);
         retries = 0;
-        final accountWatch = Timer.periodic(const Duration(seconds: 15), (_) async {
+        final accountWatch = Timer.periodic(const Duration(seconds: 15), (
+          _,
+        ) async {
           if (await ApiService().getAccessToken() != token) socket.close();
         });
         try {
@@ -134,21 +151,25 @@ class NotificationService {
       }
       final focused = await windowManager.isFocused();
       if (!focused) {
+        final context = navigatorKey.currentContext;
+        final labels = context == null ? null : AppLocalizations.of(context);
+        final windows = isCustomOverlaySupported();
         await showMessageNotification(
           chatId: event['chat_id']?.toString() ?? '',
-          title: 'Xaneo', body: 'Новое зашифрованное сообщение',
+          message: event,
+          title: windows
+              ? labels?.novoeSoobschenie_1d49 ?? 'Новое сообщение'
+              : 'Xaneo',
+          body: windows
+              ? labels?.zashifrovannoeSoobschenie_ca35 ??
+                    'Зашифрованное сообщение'
+              : 'Новое зашифрованное сообщение',
         );
       }
     }
   }
 
-  /// Проверяет, поддерживается ли кастомный оверлей на текущей платформе и сессии.
-  /// На macOS и Linux Wayland кастомные оверлеи не поддерживаются из-за ограничений позиционирования окон.
-  static bool isCustomOverlaySupported() {
-    // Отключаем кастомные уведомления полностью из-за нестабильности плагина desktop_multi_window
-    // Теперь приложение будет всегда использовать стабильные нативные toast-уведомления (через local_notifier)
-    return false;
-  }
+  static bool isCustomOverlaySupported() => !kIsWeb && Platform.isWindows;
 
   /// Возвращает выбранный пользователем стиль уведомлений
   /// (`appearance_notification_style`, задаётся в настройках "Внешний вид").
@@ -229,29 +250,45 @@ class NotificationService {
     required String chatId,
     required String title,
     required String body,
+    Map<String, dynamic>? message,
+    String? eventType,
     String? avatar,
     String? gradient,
   }) async {
     final cleanTitle = stripFormatting(title);
-    final cleanBody = stripFormatting(body);
+    final context = navigatorKey.currentContext;
+    final labels = context == null ? null : AppLocalizations.of(context);
+    final typeLabel = notificationMessageType(
+      body,
+      message: message,
+      eventType: eventType,
+      labels: labels,
+    );
+    final cleanBody =
+        typeLabel ??
+        (body.trimLeft().startsWith('{') ? body.trim() : stripFormatting(body));
+    final messageId = (message?['id'] ?? message?['message_id'])?.toString();
 
     final now = DateTime.now();
     if (_lastNotifiedChatId == chatId &&
-        _lastNotifiedBody == cleanBody &&
+        (messageId != null && _lastNotifiedMessageId != null
+            ? messageId == _lastNotifiedMessageId
+            : _lastNotifiedBody == body) &&
         _lastNotifiedTime != null &&
         now.difference(_lastNotifiedTime!).inSeconds < 3) {
       debugPrint('🔔 [DEDUPLICATED] Skipping duplicate notification');
       return;
     }
     _lastNotifiedChatId = chatId;
-    _lastNotifiedBody = cleanBody;
+    _lastNotifiedBody = body;
+    _lastNotifiedMessageId = messageId;
     _lastNotifiedTime = now;
 
     final prefs = await SharedPreferences.getInstance();
     // По умолчанию кастомный оверлей включен, если он поддерживается
     final useCustomNotifications =
         isCustomOverlaySupported() &&
-        (prefs.getBool('use_custom_notifications') ?? true);
+        (prefs.getBool(customNotificationsPreference) ?? true);
     final notificationStyle = await _loadNotificationStyle(prefs);
 
     if (useCustomNotifications) {
@@ -259,9 +296,9 @@ class NotificationService {
         await _showCustomOverlay(
           chatId: chatId,
           title: cleanTitle,
-          body: cleanBody,
-          avatar: avatar,
-          gradient: gradient,
+          body: typeLabel == null
+              ? cleanBody
+              : windowsNotificationTypeLabel(typeLabel),
         );
         return;
       } catch (e) {
@@ -291,7 +328,7 @@ class NotificationService {
     final prefs = await SharedPreferences.getInstance();
     final useCustomNotifications =
         isCustomOverlaySupported() &&
-        (prefs.getBool('use_custom_notifications') ?? true);
+        (prefs.getBool(customNotificationsPreference) ?? true);
     final notificationStyle = await _loadNotificationStyle(prefs);
 
     if (useCustomNotifications) {
@@ -300,8 +337,6 @@ class NotificationService {
           callId: callId,
           callerName: callerName,
           callType: callType,
-          avatar: avatar,
-          gradient: gradient,
         );
         return;
       } catch (e) {
@@ -321,26 +356,34 @@ class NotificationService {
 
   /// Закрыть / скрыть активное уведомление звонка
   Future<void> dismissCallNotification() async {
-    if (_activeCallNotification != null) {
+    final native = _activeCallNotification;
+    final overlayCallId = _activeOverlayCallId;
+    _activeCallNotification = null;
+    _activeOverlayCallId = null;
+    if (native != null) {
       try {
-        await _activeCallNotification!.close();
+        await native.close();
       } catch (e) {
         debugPrint(
           'NotificationService: error closing native notification: $e',
         );
       }
-      _activeCallNotification = null;
     }
 
-    if (_activeCallOverlayWindowId != null) {
-      try {
-        WindowController.fromWindowId(_activeCallOverlayWindowId!).hide();
-      } catch (e) {
-        debugPrint(
-          'NotificationService: error hiding custom overlay window: $e',
-        );
-      }
-      // Do not set _activeCallOverlayWindowId to null because the window is reused
+    if (overlayCallId == null) return;
+    try {
+      await _runOverlayOperation(() async {
+        await windowsNotifications.invokeMethod<void>('dismiss_call', {
+          'call_id': overlayCallId,
+        });
+        final pending = _pendingOverlayMessage;
+        if (pending != null && _activeOverlayCallId == null) {
+          _pendingOverlayMessage = null;
+          await _presentOverlay(pending);
+        }
+      });
+    } catch (error) {
+      debugPrint('NotificationService: error dismissing custom call: $error');
     }
   }
 
@@ -536,134 +579,120 @@ class NotificationService {
     }
   }
 
-  /// Отображение кастомного анимированного оверлейного окна сообщения
+  Future<T> _runOverlayOperation<T>(Future<T> Function() operation) {
+    final result = _overlayOperations.then((_) => operation());
+    _overlayOperations = result.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    return result;
+  }
+
   Future<void> _showCustomOverlay({
     required String chatId,
     required String title,
     required String body,
-    String? avatar,
-    String? gradient,
-  }) async {
-    final primaryDisplay = await ScreenRetriever.instance.getPrimaryDisplay();
-    final visibleSize = primaryDisplay.visibleSize ?? primaryDisplay.size;
-    final visiblePosition =
-        primaryDisplay.visiblePosition ?? const Offset(0, 0);
-
-    const double width = 360;
-    const double height = 130;
-
-    // Вычисляем координаты: правый нижний угол экрана с отступами
-    final uniqueTitle =
-        'xaneo_overlay_${DateTime.now().millisecondsSinceEpoch}';
-
-    final payload = {
+  }) => _runOverlayOperation(() async {
+    final message = {
       'type': 'notification',
       'chat_id': chatId,
       'title': title,
       'body': body,
-      'avatar': avatar,
-      'gradient': gradient,
-      'unique_title': uniqueTitle,
     };
-
-    if (_overlayWindowId != null) {
-      // Re-use existing window to prevent FlutterEngine destruction crashes
-      await DesktopMultiWindow.invokeMethod(
-        _overlayWindowId!,
-        'update_notification',
-        jsonEncode(payload),
-      );
-      final window = WindowController.fromWindowId(_overlayWindowId!);
-      await window.show();
-      // Ensure the Win32 styles are reapplied just in case (e.g. if it lost topmost status)
-      int? existingHwnd = findWindowByTitle(uniqueTitle);
-      if (existingHwnd != null)
-        applyOverlayStyleWin32ToHwnd(existingHwnd, show: true);
+    if (_activeOverlayCallId != null) {
+      _pendingOverlayMessage = message;
       return;
     }
+    _pendingOverlayMessage = null;
+    await _presentOverlay(message);
+  });
 
-    // Создаем второе окно через desktop_multi_window
-    final window = await DesktopMultiWindow.createWindow(jsonEncode(payload));
-    _overlayWindowId = window.windowId;
-    await window.setTitle(uniqueTitle);
-
-    // Ждем установки заголовка на уровне Win32 (обычно мгновенно)
-    int? newHwnd;
-    for (int i = 0; i < 20; i++) {
-      newHwnd = findWindowByTitle(uniqueTitle);
-      if (newHwnd != null) break;
-      await Future.delayed(const Duration(milliseconds: 5));
-    }
-
-    if (newHwnd != null) {
-      // Моментально прячем и применяем стили Win32 еще ДО того как Flutter начнет рендер!
-      // Это полностью устраняет белую вспышку и гарантирует правильное позиционирование относительно рабочего стола.
-      applyOverlayStyleWin32ToHwnd(newHwnd, show: false);
-    }
-  }
-
-  /// Отображение кастомного анимированного оверлейного окна входящего звонка
   Future<void> _showCustomCallOverlay({
     required String callId,
     required String callerName,
     required String callType,
-    String? avatar,
-    String? gradient,
   }) async {
     await dismissCallNotification();
-
-    final primaryDisplay = await ScreenRetriever.instance.getPrimaryDisplay();
-    final visibleSize = primaryDisplay.visibleSize ?? primaryDisplay.size;
-    final visiblePosition =
-        primaryDisplay.visiblePosition ?? const Offset(0, 0);
-
-    const double width = 360;
-    const double height =
-        145; // Слегка выше для красивого размещения кнопок звонка
-
-    final uniqueTitle =
-        'xaneo_call_overlay_${DateTime.now().millisecondsSinceEpoch}';
-
-    final payload = {
-      'type': 'call_incoming',
-      'call_id': callId,
-      'title': 'Входящий вызов',
-      'body': callerName,
-      'call_type': callType,
-      'avatar': avatar,
-      'gradient': gradient,
-      'unique_title': uniqueTitle,
-    };
-
-    if (_overlayWindowId != null) {
-      _activeCallOverlayWindowId = _overlayWindowId;
-      await DesktopMultiWindow.invokeMethod(
-        _overlayWindowId!,
-        'update_notification',
-        jsonEncode(payload),
-      );
-      final window = WindowController.fromWindowId(_overlayWindowId!);
-      await window.show();
-      int? existingHwnd = findWindowByTitle(uniqueTitle);
-      if (existingHwnd != null)
-        applyOverlayStyleWin32ToHwnd(existingHwnd, show: true);
+    final manager = _callManager;
+    if (manager != null &&
+        (manager.state != CallState.incoming ||
+            manager.activeCallId != callId)) {
       return;
     }
-
-    final window = await DesktopMultiWindow.createWindow(jsonEncode(payload));
-    _overlayWindowId = window.windowId;
-    _activeCallOverlayWindowId = _overlayWindowId;
-    await window.setTitle(uniqueTitle);
-
-    int? newHwnd;
-    for (int i = 0; i < 20; i++) {
-      newHwnd = findWindowByTitle(uniqueTitle);
-      if (newHwnd != null) break;
-      await Future.delayed(const Duration(milliseconds: 5));
+    _activeOverlayCallId = callId;
+    try {
+      await _runOverlayOperation(() async {
+        if (_activeOverlayCallId != callId) return;
+        await _presentOverlay({
+          'type': 'call_incoming',
+          'call_id': callId,
+          'call_type': callType,
+          'body': callerName,
+        }, callId: callId);
+      });
+    } catch (_) {
+      if (_activeOverlayCallId != callId) return;
+      _activeOverlayCallId = null;
+      rethrow;
     }
+  }
 
-    if (newHwnd != null) {
-      applyOverlayStyleWin32ToHwnd(newHwnd, show: false);
-    }
+  Future<void> _presentOverlay(
+    Map<String, dynamic> payload, {
+    String? callId,
+  }) async {
+    if (callId != null && _activeOverlayCallId != callId) return;
+    final context = navigatorKey.currentContext;
+    final labels = context == null ? null : AppLocalizations.of(context);
+    final theme = context?.read<ThemeProvider?>();
+    final family = theme?.fontFamily ?? 'Inter';
+    final imported = XnxFontLoader.filesFor(family);
+    const bundledFonts = {
+      'Inter': ['Inter-Regular.ttf', 'Inter-Medium.ttf', 'Inter-Bold.ttf'],
+      'Onest': ['Onest.ttf'],
+      'Geist': ['Geist.ttf'],
+    };
+    final fontPaths = imported.isNotEmpty
+        ? imported
+        : [
+            for (final name in bundledFonts[family] ?? const <String>[])
+              'data/flutter_assets/assets/fonts/$name',
+          ];
+    final isCall = payload['type'] == 'call_incoming';
+    final shown = await windowsNotifications.invokeMethod<bool>('show', {
+      ...payload,
+      'font_family': imported.isEmpty ? family : theme?.xnxTheme?.fontFamily,
+      'font_paths': fontPaths,
+      'icons': {
+        'reply': FontAwesomeIcons.reply.codePoint,
+        'open': FontAwesomeIcons.arrowUpRightFromSquare.codePoint,
+        'close': FontAwesomeIcons.xmark.codePoint,
+        'accept': FontAwesomeIcons.phone.codePoint,
+        'decline': FontAwesomeIcons.phoneSlash.codePoint,
+        'send': FontAwesomeIcons.solidPaperPlane.codePoint,
+        'sending': FontAwesomeIcons.spinner.codePoint,
+      },
+      'palette': windowsNotificationPalette(
+        dark: theme?.isDarkMode ?? true,
+        theme: theme?.xnxTheme,
+      ),
+      if (isCall) ...{
+        'title': payload['body'],
+        'body': payload['call_type'] == 'video'
+            ? labels?.vhodyaschiyVideozvonok_14d4 ?? 'Входящий видеозвонок'
+            : labels?.vhodyaschiyVyzov_d2f3 ?? 'Входящий звонок',
+      },
+      'reply': labels?.otvetit_e568 ?? 'Ответить',
+      'open': labels?.openChat ?? 'Открыть чат',
+      'send': labels?.otpravit_6da0 ?? 'Отправить',
+      'cancel': labels?.otmena_987b ?? 'Отмена',
+      'send_error':
+          labels?.neUdalosVypolnitDeystvie_3cfd ?? 'Не удалось отправить',
+      'reply_hint': labels?.vashOtvet_40c2 ?? 'Ваш ответ',
+      'accept': labels?.prinyat_5dc5 ?? 'Принять',
+      'decline': labels?.otklonit_8b0d ?? 'Отклонить',
+    });
+    if (shown != true)
+      throw StateError('Windows notification could not be shown');
   }
 }
